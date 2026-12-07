@@ -60,9 +60,17 @@ pub(crate) fn run(
     let paths = crate::selection::paths(&items);
     let count = paths.len();
 
+    // Logged before the launch, not only after it: `deliver` blocks until the
+    // app's process exists, and a security product that holds new processes
+    // for a verdict (AVG/Avast "hardened mode", SmartScreen) can keep it there
+    // indefinitely. Without this line a click Explorer never delivered and a
+    // click stuck behind such a prompt leave the same empty log.
+    crate::logging::invoking(action.as_str(), count);
+    let started = std::time::Instant::now();
+
     match crate::launch::deliver(&paths, action, profile_id) {
         Ok(handoff) => {
-            crate::logging::invoked(action.as_str(), count, &handoff);
+            crate::logging::invoked(action.as_str(), count, &handoff, started.elapsed());
             Ok(())
         }
         Err(err) => {
