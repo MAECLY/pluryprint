@@ -35,7 +35,7 @@ BEGIN
       VALUE "LegalCopyright",   "AGPL-3.0-only"
       VALUE "OriginalFilename", "shell_ext_win.dll"
       VALUE "ProductName",      "Pluryprint"
-      VALUE "ProductVersion",   "0.0.6.0"
+      VALUE "ProductVersion",   "0.0.6"
     END
   END
   BLOCK "VarFileInfo"

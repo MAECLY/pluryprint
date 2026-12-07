@@ -11,14 +11,29 @@
 # touching a release, to check that the pipeline still compiles. It needs no
 # secret.
 #
-# There is no Apple Developer ID and no Windows code-signing certificate
-# (decision D2, as in Versorium): macOS bundles are signed ad hoc
-# (tauri.conf.json `signingIdentity: "-"`), the installers are not
-# Authenticode-signed, and the release notes say how to get past Gatekeeper and
-# SmartScreen. The Linux AppImage and .deb carry no GPG signature either: no
-# apt repository serves them, so one would check nothing. Every UPDATE
-# artifact is signed with the project's own minisign key, which the app
-# verifies before installing, and SHA256SUMS covers every asset.
+# There is no Apple Developer ID (decision D2, as in Versorium): macOS bundles
+# are signed ad hoc (tauri.conf.json `signingIdentity: "-"`), and the release
+# notes say how to get past Gatekeeper. The Linux AppImage and .deb carry no
+# GPG signature either: no apt repository serves them, so one would check
+# nothing. Every UPDATE artifact is signed with the project's own minisign
+# key, which the app verifies before installing, and SHA256SUMS covers every
+# asset.
+#
+# Windows (ADR-0018, docs/07-build-and-release/code-signing.md): the programs
+# and the installers are Authenticode-signed by SignPath Foundation through
+# SignPath's free open-source program, in two passes, because SignPath cannot
+# sign inside an NSIS installer:
+#
+#   build (--no-bundle) -> sign-windows-binaries -> bundle-windows
+#     -> sign-windows-installers -> sign (minisign) -> publish
+#
+# Signing is on only for a tag push in a repository that sets the variable
+# SIGNPATH_ORGANIZATION_ID (with the secret SIGNPATH_API_TOKEN, and optionally
+# SIGNPATH_PROJECT_SLUG and SIGNPATH_SIGNING_POLICY_SLUG). Otherwise, and on
+# every workflow_dispatch, both signing jobs pass the files through unchanged
+# and warn that the Windows binaries are not Authenticode-signed. Each signing
+# request waits for a person to approve it in SignPath (a Foundation rule).
+# SumatraPDF.exe is never sent: it ships as its author signed it.
 #
 # Who holds what (least privilege):
 #
@@ -26,7 +41,11 @@
 #   scripts, proc macros, the bundler). It gets a read-only token, no stored
 #   git credentials and no secret: tauri needs a key to make the update
 #   artifacts, so each build signs with a throwaway key generated on the spot,
-#   and those signatures are thrown away.
+#   and those signatures are thrown away. The Windows builds only compile;
+#   bundle-windows packages the signed programs, with no secret either.
+# - sign-windows-binaries and sign-windows-installers build nothing. They hold
+#   the SignPath API token, in the one step that submits the files, and check
+#   every signature SignPath returns.
 # - sign runs no build. It downloads the finished files and signs them with
 #   the real key, which exists only in the environment of that one step.
 # - publish is the only job with `contents: write`. It runs no third-party
@@ -107,9 +126,13 @@ jobs:
           fi
           ext=$(grep -m1 '^version = ' shell-ext-win/Cargo.toml | cut -d'"' -f2)
           dll=$(sed -n 's/^ *VALUE "FileVersion", *"\([0-9.]*\)"$/\1/p' shell-ext-win/res/shellext.rc)
-          echo "shell-ext-win/Cargo.toml=$ext  shellext.rc FileVersion=$dll"
-          if [ "$ext" != "$crate" ] || [ "$dll" != "${crate%%-*}.0" ]; then
-            echo "::error::The Explorer extension is not at $crate (Cargo.toml=$ext, DLL FileVersion=$dll). Run scripts/bump-version.sh."
+          # The ProductVersion string is the version itself, as in
+          # pluryprint.exe and the setup: SignPath signs only files whose
+          # product version is the release's.
+          product=$(sed -n 's/^ *VALUE "ProductVersion", *"\([^"]*\)"$/\1/p' shell-ext-win/res/shellext.rc)
+          echo "shell-ext-win/Cargo.toml=$ext  shellext.rc FileVersion=$dll ProductVersion=$product"
+          if [ "$ext" != "$crate" ] || [ "$dll" != "${crate%%-*}.0" ] || [ "$product" != "$crate" ]; then
+            echo "::error::The Explorer extension is not at $crate (Cargo.toml=$ext, DLL FileVersion=$dll, ProductVersion=$product). Run scripts/bump-version.sh."
             exit 1
           fi
 
@@ -181,21 +204,23 @@ jobs:
             args: '--target x86_64-apple-darwin --bundles app,dmg'
             label: apple_intel
             python: python3
+          # The Windows builds only compile (--no-bundle): the programs are
+          # signed first (sign-windows-binaries), and bundle-windows makes
+          # the NSIS installers from the signed copies.
           - name: Windows (x64)
             platform: windows-latest
             target: x86_64-pc-windows-msvc
-            args: '--target x86_64-pc-windows-msvc --bundles nsis'
+            args: '--target x86_64-pc-windows-msvc --no-bundle'
             label: windows_x64
             arch: x64
             python: python
           - name: Windows (ARM64)
             # Cross-compiled on the x64 runner: clang (for ring) and the MSVC
             # ARM64 libraries are on windows-latest, as ci.yml's aarch64 lane
-            # shows. The NSIS installer itself is x86 and runs emulated on ARM;
-            # what it installs is native ARM64.
+            # shows.
             platform: windows-latest
             target: aarch64-pc-windows-msvc
-            args: '--target aarch64-pc-windows-msvc --bundles nsis'
+            args: '--target aarch64-pc-windows-msvc --no-bundle'
             label: windows_arm64
             arch: arm64
             python: python
@@ -357,6 +382,7 @@ jobs:
       # no empty environment variables), deleted afterwards. The real key
       # never reaches this job; the sign job replaces every signature.
       - name: Build (update artifacts signed with a throwaway key)
+        if: ${{ !startsWith(matrix.platform, 'windows') }}
         shell: bash
         env:
           ARGS: ${{ matrix.args }}
@@ -372,38 +398,82 @@ jobs:
           # shellcheck disable=SC2086 # ARGS is a list of arguments
           pnpm tauri build $ARGS --ci
 
-      # NFR-006: the Windows installer must stay within 20 MB. The size is
-      # written to the job summary every time; over budget is an error, and
-      # a red build means no draft is made.
-      - name: Installer size budget (NFR-006)
+      # Windows compiles only (`--no-bundle` in its args): nothing is
+      # bundled, so no update artifact is made and no key is needed.
+      # bundle-windows makes the installers once the programs are signed.
+      - name: Compile (Windows, bundled later from the signed programs)
         if: startsWith(matrix.platform, 'windows')
-        shell: pwsh
+        shell: bash
         env:
-          TARGET: ${{ matrix.target }}
+          ARGS: ${{ matrix.args }}
         run: |
-          $budget = 20MB
-          $exe = Get-ChildItem "src-tauri/target/$env:TARGET/release/bundle/nsis" -Filter *-setup.exe | Select-Object -First 1
-          if (-not $exe) { throw "no NSIS installer was built" }
-          $mib = [math]::Round($exe.Length / 1MB, 2)
-          "| Installer | Size | Budget |`n|---|---|---|`n| $($exe.Name) | $mib MiB ($($exe.Length) bytes) | 20 MiB |" >> $env:GITHUB_STEP_SUMMARY
-          if ($exe.Length -gt $budget) { Write-Host "::error::$($exe.Name) is $mib MiB, over the 20 MiB budget of NFR-006"; exit 1 }
+          set -euo pipefail
+          # shellcheck disable=SC2086 # ARGS is a list of arguments
+          pnpm tauri build $ARGS --ci
 
-      # Both Windows installers must carry SumatraPDF, its licence and source
-      # offer, and both Explorer DLLs.
-      - name: Installer contents (Windows)
+      # What bundle-windows packages: the three programs (the console CLI
+      # and the browser bridge, FR-127, are binaries of the app crate, which
+      # the NSIS bundle installs next to it), and the resources the
+      # installer needs.
+      - name: Build contents (Windows)
         if: startsWith(matrix.platform, 'windows')
         shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
         run: |
           foreach ($f in 'sumatrapdf/SumatraPDF.exe', 'sumatrapdf/LICENSE.txt', 'sumatrapdf/SOURCE-OFFER.txt', 'shellext/x64/shell_ext_win.dll', 'shellext/arm64/shell_ext_win.dll') {
-            if (-not (Test-Path "src-tauri/target/$env:TARGET/release/resources/$f")) { throw "the bundle has no resources/$f" }
+            if (-not (Test-Path "src-tauri/target/$env:TARGET/release/resources/$f")) { throw "the build has no resources/$f" }
           }
-          # The console CLI and the browser bridge (FR-127) are cargo binaries
-          # of the app crate, which the NSIS bundle installs next to it.
-          foreach ($f in 'pluryprint-cli.exe', 'pluryprint-bridge.exe') {
+          foreach ($f in 'pluryprint.exe', 'pluryprint-cli.exe', 'pluryprint-bridge.exe') {
             if (-not (Test-Path "src-tauri/target/$env:TARGET/release/$f")) { throw "the build has no $f" }
           }
+
+      # The files the first signing pass signs, in the layout
+      # .signpath/artifact-configurations/windows-binaries.xml names. Each
+      # job contributes its three programs; the x64 job also the two
+      # Explorer DLLs (both jobs build both, from the same source, and the
+      # signed set holds each DLL once). SignPath signs only files whose
+      # ProductName is Pluryprint and whose ProductVersion is the release's,
+      # so that is checked here, on every build, before anyone is asked to
+      # approve a request SignPath would refuse.
+      - name: Stage the programs to sign (Windows)
+        if: startsWith(matrix.platform, 'windows')
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          LABEL: ${{ matrix.label }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $version = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "(.*)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $out = "windows-binaries/$env:LABEL"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $files = @()
+          foreach ($f in 'pluryprint.exe', 'pluryprint-cli.exe', 'pluryprint-bridge.exe') {
+            Copy-Item "src-tauri/target/$env:TARGET/release/$f" "$out/$f"
+            $files += "$out/$f"
+          }
+          if ($env:ARCH -eq 'x64') {
+            foreach ($arch in 'x64', 'arm64') {
+              New-Item -ItemType Directory -Force "windows-binaries/shellext/$arch" | Out-Null
+              Copy-Item "src-tauri/resources/shellext/$arch/shell_ext_win.dll" "windows-binaries/shellext/$arch/shell_ext_win.dll"
+              $files += "windows-binaries/shellext/$arch/shell_ext_win.dll"
+            }
+          }
+          foreach ($f in $files) {
+            $info = (Get-Item $f).VersionInfo
+            Write-Host "$f ProductName=$($info.ProductName) ProductVersion=$($info.ProductVersion)"
+            if ($info.ProductName -ne 'Pluryprint') { throw "$f has ProductName '$($info.ProductName)', expected Pluryprint" }
+            if ($info.ProductVersion -ne $version) { throw "$f has ProductVersion '$($info.ProductVersion)', expected $version (scripts/bump-version.sh)" }
+          }
+
+      - name: Upload the programs to sign (Windows)
+        if: startsWith(matrix.platform, 'windows')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-binaries-${{ matrix.label }}
+          path: windows-binaries/
+          if-no-files-found: error
+          retention-days: 7
 
       # Each Mac build is the architecture its name says, the CLI included,
       # and the Intel build starts under Rosetta on the Apple silicon runner.
@@ -516,8 +586,9 @@ jobs:
 
       # The release names, and no throwaway signature among them. Not `dist/`:
       # that is Vite's output (index.html, assets/), which would ride along into
-      # the artifact and the release.
+      # the artifact and the release. (Windows stages in bundle-windows.)
       - name: Stage the release files
+        if: ${{ !startsWith(matrix.platform, 'windows') }}
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -549,6 +620,7 @@ jobs:
             "release-staging/Pluryprint_${version}_${LABEL}.AppImage"
 
       - name: Upload the unsigned files
+        if: ${{ !startsWith(matrix.platform, 'windows') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-${{ matrix.label }}
@@ -556,12 +628,475 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # First Authenticode pass (ADR-0018): the six programs and the two Explorer
+  # DLLs, as one SignPath signing request that a person approves in SignPath.
+  # It builds nothing and checks nothing out; the SignPath API token reaches
+  # only the step that submits the request. On a GitHub-hosted runner, as
+  # SignPath requires for open-source projects.
+  sign-windows-binaries:
+    name: Sign the Windows programs (SignPath)
+    needs: [build]
+    # build runs on workflow_dispatch too (passthrough); only its success
+    # matters, not the skipped guard before it.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      actions: read # SignPath reads the artifact through the job's token
+    outputs:
+      enabled: ${{ steps.mode.outputs.enabled }}
+    steps:
+      # On only for a tag push with SIGNPATH_ORGANIZATION_ID set; the version
+      # is the tag's, the one SignPath requires every file to carry.
+      - name: Signing mode
+        id: mode
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          ORGANIZATION: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = push ] && [ -n "$ORGANIZATION" ]; then
+            version="${GITHUB_REF_NAME#v}"
+            semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+            [[ "$version" =~ $semver ]] || { echo "::error::$GITHUB_REF_NAME is not v<SemVer>"; exit 1; }
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            echo "Signing $version through SignPath"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::The Windows binaries are not Authenticode-signed: SignPath signing is off (it needs a tag push and the SIGNPATH_ORGANIZATION_ID variable). They pass through unchanged."
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: windows-binaries-windows_*
+          path: to-sign
+          merge-multiple: true
+
+      # One artifact, one signing request, one approval.
+      - name: Upload the programs as one artifact
+        id: upload
+        if: steps.mode.outputs.enabled == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-binaries-to-sign
+          path: to-sign/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+      # Waits for the approval: up to two hours.
+      - name: Sign with SignPath
+        if: steps.mode.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'pluryprint' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: windows-binaries
+          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+          parameters: |
+            version: "${{ steps.mode.outputs.version }}"
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: signed
+
+      - name: Pass the programs through unsigned
+        if: steps.mode.outputs.enabled != 'true'
+        shell: bash
+        run: cp -R to-sign signed
+
+      # Exactly the eight files windows-binaries.xml names, nothing else.
+      - name: The eight Windows programs
+        shell: pwsh
+        run: |
+          $expected = @(
+            'shellext/arm64/shell_ext_win.dll',
+            'shellext/x64/shell_ext_win.dll',
+            'windows_arm64/pluryprint-bridge.exe',
+            'windows_arm64/pluryprint-cli.exe',
+            'windows_arm64/pluryprint.exe',
+            'windows_x64/pluryprint-bridge.exe',
+            'windows_x64/pluryprint-cli.exe',
+            'windows_x64/pluryprint.exe'
+          )
+          $root = (Resolve-Path signed).Path
+          $got = @(Get-ChildItem -Recurse -File signed | ForEach-Object { [IO.Path]::GetRelativePath($root, $_.FullName).Replace('\', '/') } | Sort-Object)
+          if (($got -join "`n") -ne (($expected | Sort-Object) -join "`n")) {
+            throw "expected $($expected -join ', '); found $($got -join ', ')"
+          }
+
+      # Valid, by SignPath Foundation, and timestamped (so the signature
+      # outlives the certificate). Any other answer stops the release.
+      - name: Check the Authenticode signatures
+        if: steps.mode.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($file in Get-ChildItem -Recurse -File signed) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            $subject = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '<unsigned>' }
+            $stamped = $null -ne $sig.TimeStamperCertificate
+            Write-Host "$($file.FullName): $($sig.Status) | $subject | timestamped: $stamped"
+            if ($sig.Status -ne 'Valid' -or $subject -notlike '*SignPath Foundation*' -or -not $stamped) {
+              Write-Host "::error::$($file.Name) is not validly signed by SignPath Foundation with a timestamp"
+              $bad++
+            }
+          }
+          if ($bad) { exit 1 }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-binaries-signed
+          path: signed/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The NSIS installers, made from the signed programs. The bundler
+  # compiles nothing; --no-binary-patching keeps it from rewriting
+  # pluryprint.exe (which would break its signature), and no tauri config
+  # has a signCommand or certificateThumbprint, so it signs nothing either:
+  # the installers carry the signed bytes, SumatraPDF.exe as its author
+  # signed it, and an unsigned uninstall.exe (makensis writes it; SignPath
+  # cannot reach it). No secret: tauri needs a key for the update artifact,
+  # so it gets a throwaway one, as in build.
+  bundle-windows:
+    name: Bundle (${{ matrix.name }})
+    needs: [sign-windows-binaries]
+    if: ${{ !cancelled() && needs.sign-windows-binaries.result == 'success' }}
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The NSIS installer itself is x86 and runs emulated on ARM; what
+          # it installs is native ARM64.
+          - name: Windows (x64)
+            target: x86_64-pc-windows-msvc
+            args: '--target x86_64-pc-windows-msvc --bundles nsis --no-binary-patching'
+            label: windows_x64
+            arch: x64
+          - name: Windows (ARM64)
+            target: aarch64-pc-windows-msvc
+            args: '--target aarch64-pc-windows-msvc --bundles nsis --no-binary-patching'
+            label: windows_arm64
+            arch: arm64
+    env:
+      SIGNED: ${{ needs.sign-windows-binaries.outputs.enabled }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+
+      # No dependency cache in a release (see the header).
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      # The tauri CLI reads the crate's metadata to find the programs.
+      - name: Rust toolchain
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add --toolchain stable "$TARGET"
+
+      # The tauri CLI at the version the lockfile pins, with no install
+      # script run.
+      - name: Install the tauri CLI
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Fetch SumatraPDF (${{ matrix.arch }})
+        shell: powershell
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: ./scripts/fetch-sumatrapdf.ps1 -Arch $env:ARCH
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-binaries-signed
+          path: signed
+
+      # Where `tauri bundle` and the NSIS hooks read them: the programs from
+      # the target folder, the DLLs from the resources folder.
+      - name: Put the signed programs in place
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          $release = "src-tauri/target/$env:TARGET/release"
+          New-Item -ItemType Directory -Force $release | Out-Null
+          foreach ($f in 'pluryprint.exe', 'pluryprint-cli.exe', 'pluryprint-bridge.exe') {
+            Copy-Item "signed/$env:LABEL/$f" "$release/$f"
+          }
+          foreach ($arch in 'x64', 'arm64') {
+            New-Item -ItemType Directory -Force "src-tauri/resources/shellext/$arch" | Out-Null
+            Copy-Item "signed/shellext/$arch/shell_ext_win.dll" "src-tauri/resources/shellext/$arch/shell_ext_win.dll"
+          }
+          Get-ChildItem -Recurse -File signed | ForEach-Object { "$((Get-FileHash $_.FullName).Hash)  $($_.FullName)" }
+
+      - name: Bundle (update artifact signed with a throwaway key)
+        shell: bash
+        env:
+          ARGS: ${{ matrix.args }}
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/throwaway.key"
+          pass=$(openssl rand -hex 24)
+          pnpm tauri signer generate --ci --force -p "$pass" -w "$key"
+          TAURI_SIGNING_PRIVATE_KEY="$(cat "$key")"
+          export TAURI_SIGNING_PRIVATE_KEY
+          export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$pass"
+          rm -f "$key" "$key.pub"
+          # shellcheck disable=SC2086 # ARGS is a list of arguments
+          pnpm tauri bundle $ARGS --ci
+
+      # NFR-006: the Windows installer must stay within 20 MB. The size is
+      # written to the job summary every time; over budget is an error, and
+      # a red build means no draft is made.
+      - name: Installer size budget (NFR-006)
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $budget = 20MB
+          $exe = Get-ChildItem "src-tauri/target/$env:TARGET/release/bundle/nsis" -Filter *-setup.exe | Select-Object -First 1
+          if (-not $exe) { throw "no NSIS installer was built" }
+          $mib = [math]::Round($exe.Length / 1MB, 2)
+          "| Installer | Size | Budget |`n|---|---|---|`n| $($exe.Name) | $mib MiB ($($exe.Length) bytes) | 20 MiB |" >> $env:GITHUB_STEP_SUMMARY
+          if ($exe.Length -gt $budget) { Write-Host "::error::$($exe.Name) is $mib MiB, over the 20 MiB budget of NFR-006"; exit 1 }
+
+      # Both Windows installers must carry SumatraPDF, its licence and source
+      # offer, both Explorer DLLs, the CLI and the browser bridge (FR-127),
+      # byte for byte the files that were signed (and SumatraPDF the one
+      # the fetch script verified). 7-Zip, on every Windows runner, reads
+      # the NSIS archive.
+      - name: Installer contents (Windows)
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          $exe = Get-ChildItem "src-tauri/target/$env:TARGET/release/bundle/nsis" -Filter *-setup.exe | Select-Object -First 1
+          $out = Join-Path $env:RUNNER_TEMP installer
+          Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
+          & 7z x -y "-o$out" $exe.FullName | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7-Zip could not read $($exe.Name)" }
+          function Find-Packed([string] $rel) {
+            $hits = @(Get-ChildItem -Recurse -File $out | Where-Object { $_.FullName.Replace('\', '/').EndsWith("/$rel") })
+            if ($hits.Count -ne 1) { throw "$($exe.Name) holds $($hits.Count) copies of $rel, expected 1" }
+            $hits[0].FullName
+          }
+          foreach ($f in 'resources/sumatrapdf/LICENSE.txt', 'resources/sumatrapdf/SOURCE-OFFER.txt') { Find-Packed $f | Out-Null }
+          $same = [ordered]@{
+            'pluryprint.exe'                           = "signed/$env:LABEL/pluryprint.exe"
+            'resources/shellext/x64/shell_ext_win.dll'   = 'signed/shellext/x64/shell_ext_win.dll'
+            'resources/shellext/arm64/shell_ext_win.dll' = 'signed/shellext/arm64/shell_ext_win.dll'
+            'resources/sumatrapdf/SumatraPDF.exe'      = 'src-tauri/resources/sumatrapdf/SumatraPDF.exe'
+          }
+          # The console CLI and the browser bridge are binaries of the app
+          # crate, which the NSIS bundle installs next to it.
+          foreach ($f in 'pluryprint-cli.exe', 'pluryprint-bridge.exe') {
+            $same[$f] = "signed/$env:LABEL/$f"
+          }
+          foreach ($rel in $same.Keys) {
+            $packed = Find-Packed $rel
+            if ((Get-FileHash $packed).Hash -ne (Get-FileHash $same[$rel]).Hash) { throw "$rel in $($exe.Name) differs from $($same[$rel])" }
+            Write-Host "$rel is $($same[$rel])"
+          }
+          "packed=$out" >> $env:GITHUB_ENV
+
+      # With signing on: the packed programs still carry SignPath
+      # Foundation's signature (proof that --no-binary-patching left them
+      # alone), and SumatraPDF its author's.
+      - name: Installer signatures (Windows)
+        if: env.SIGNED == 'true'
+        shell: pwsh
+        run: |
+          $bad = 0
+          $files = Get-ChildItem -Recurse -File $env:packed | Where-Object { $_.Name -in 'pluryprint.exe', 'pluryprint-cli.exe', 'pluryprint-bridge.exe', 'shell_ext_win.dll', 'SumatraPDF.exe' }
+          if ($files.Count -ne 6) { throw "expected 6 programs in the installer, found $($files.Count)" }
+          foreach ($file in $files) {
+            $want = if ($file.Name -eq 'SumatraPDF.exe') { '*Krzysztof Kowalczyk*' } else { '*SignPath Foundation*' }
+            $sig = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            $subject = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '<unsigned>' }
+            Write-Host "$($file.FullName): $($sig.Status) | $subject"
+            if ($sig.Status -ne 'Valid' -or $subject -notlike $want) {
+              Write-Host "::error::$($file.Name) in the installer is not validly signed by $want"
+              $bad++
+            }
+          }
+          if ($bad) { exit 1 }
+
+      # The release name, and no throwaway signature (release_tools.py
+      # stage-bundle, as in build).
+      - name: Stage the installer
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          version=$(grep -m1 '^version = ' src-tauri/Cargo.toml | cut -d'"' -f2)
+          python -I scripts/release/release_tools.py stage-bundle \
+            --bundle-dir "src-tauri/target/$TARGET/release/bundle" \
+            --label "$LABEL" --version "$version" --out release-staging
+          ls -la release-staging
+
+      # SignPath signs only an installer whose ProductName is Pluryprint and
+      # whose ProductVersion is the release's.
+      - name: Installer version information
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "(.*)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $exes = @(Get-ChildItem release-staging -Filter *.exe)
+          if ($exes.Count -ne 1) { throw "staged $($exes.Count) installers, expected 1" }
+          $info = $exes[0].VersionInfo
+          Write-Host "$($exes[0].Name) ProductName=$($info.ProductName) ProductVersion=$($info.ProductVersion)"
+          if ($info.ProductName -ne 'Pluryprint') { throw "$($exes[0].Name) has ProductName '$($info.ProductName)', expected Pluryprint" }
+          if ($info.ProductVersion -ne $version) { throw "$($exes[0].Name) has ProductVersion '$($info.ProductVersion)', expected $version" }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-installer-${{ matrix.label }}
+          path: release-staging/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Second Authenticode pass: the two installers, as one SignPath signing
+  # request (a second approval). Before minisign, so the update signatures
+  # and SHA256SUMS cover the Authenticode-signed bytes.
+  sign-windows-installers:
+    name: Sign the Windows installers (SignPath)
+    needs: [bundle-windows]
+    if: ${{ !cancelled() && needs.bundle-windows.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      actions: read # SignPath reads the artifact through the job's token
+    steps:
+      - name: Signing mode
+        id: mode
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          ORGANIZATION: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = push ] && [ -n "$ORGANIZATION" ]; then
+            version="${GITHUB_REF_NAME#v}"
+            semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+            [[ "$version" =~ $semver ]] || { echo "::error::$GITHUB_REF_NAME is not v<SemVer>"; exit 1; }
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            echo "Signing $version through SignPath"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::The Windows installers are not Authenticode-signed: SignPath signing is off (it needs a tag push and the SIGNPATH_ORGANIZATION_ID variable). They pass through unchanged."
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: windows-installer-*
+          path: to-sign
+          merge-multiple: true
+
+      - name: Upload the installers as one artifact
+        id: upload
+        if: steps.mode.outputs.enabled == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-installers-to-sign
+          path: to-sign/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+      # Waits for the approval: up to two hours.
+      - name: Sign with SignPath
+        if: steps.mode.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'pluryprint' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: windows-installers
+          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+          parameters: |
+            version: "${{ steps.mode.outputs.version }}"
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: signed
+
+      - name: Pass the installers through unsigned
+        if: steps.mode.outputs.enabled != 'true'
+        shell: bash
+        run: cp -R to-sign signed
+
+      # Exactly the two installers windows-installers.xml names.
+      - name: The two Windows installers
+        shell: pwsh
+        run: |
+          $got = @(Get-ChildItem -Recurse -File signed | ForEach-Object Name | Sort-Object)
+          if ($got.Count -ne 2 -or $got[0] -notlike 'Pluryprint_*_windows_arm64.exe' -or $got[1] -notlike 'Pluryprint_*_windows_x64.exe') {
+            throw "expected Pluryprint_<version>_windows_arm64.exe and _windows_x64.exe; found $($got -join ', ')"
+          }
+
+      - name: Check the Authenticode signatures
+        if: steps.mode.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($file in Get-ChildItem -Recurse -File signed) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            $subject = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '<unsigned>' }
+            $stamped = $null -ne $sig.TimeStamperCertificate
+            Write-Host "$($file.FullName): $($sig.Status) | $subject | timestamped: $stamped"
+            if ($sig.Status -ne 'Valid' -or $subject -notlike '*SignPath Foundation*' -or -not $stamped) {
+              Write-Host "::error::$($file.Name) is not validly signed by SignPath Foundation with a timestamp"
+              $bad++
+            }
+          }
+          if ($bad) { exit 1 }
+
+      # "unsigned" in these names means "no update signature yet": the sign
+      # job (minisign) and publish read the installers under the names and
+      # layout every other build uploads.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-windows_x64
+          path: signed/Pluryprint_*_windows_x64.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-windows_arm64
+          path: signed/Pluryprint_*_windows_arm64.exe
+          if-no-files-found: error
+          retention-days: 7
+
   # The only place the real key exists: one step, on a runner that has built
-  # nothing and runs nothing but the tauri CLI.
+  # nothing and runs nothing but the tauri CLI. It waits for the Windows
+  # installers' Authenticode signatures, which its signatures must cover.
   sign:
     name: Sign the update artifacts
-    needs: [build]
-    if: github.event_name == 'push' && needs.build.result == 'success'
+    needs: [build, sign-windows-installers]
+    if: github.event_name == 'push' && needs.build.result == 'success' && needs.sign-windows-installers.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -629,7 +1164,7 @@ jobs:
   # carry.
   publish:
     name: Upload the draft
-    needs: [build, sign]
+    needs: [build, sign-windows-installers, sign]
     if: github.event_name == 'push' && needs.sign.result == 'success'
     runs-on: ubuntu-latest
     permissions:

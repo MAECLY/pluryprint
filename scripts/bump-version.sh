@@ -10,8 +10,12 @@
 #
 # The Explorer extension (shell-ext-win) ships in the same installer, so its
 # Cargo.toml, Cargo.lock and the VERSIONINFO of res/shellext.rc (the version
-# Windows shows for shell_ext_win.dll) move with the app. VERSIONINFO is four
-# numbers: X.Y.Z.0, without the pre-release suffix.
+# Windows shows for shell_ext_win.dll) move with the app. The numeric
+# FILEVERSION/PRODUCTVERSION and the FileVersion string are four numbers,
+# X.Y.Z.0, without the pre-release suffix. The ProductVersion string is the
+# version itself, as tauri writes it into pluryprint.exe and the NSIS setup:
+# SignPath (code-signing.md) requires one product version across every file
+# it signs in a release.
 #
 # A version with a pre-release suffix (0.2.0-beta.1) is published to the beta
 # channel; one without is stable. .github/workflows/release.yml refuses a tag
@@ -33,7 +37,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --root) shift; root="$(cd "${1:?--root needs a directory}" && pwd)" ;;
     --no-cargo) run_cargo=0 ;;
-    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
     *) version="$1" ;;
   esac
@@ -88,7 +92,8 @@ def crate(toml_path, lock_path):
 crate(cargo_toml, cargo_lock)
 crate(ext_toml, ext_lock)
 
-# VERSIONINFO: FILEVERSION / PRODUCTVERSION a,b,c,0 and the matching strings.
+# VERSIONINFO: FILEVERSION / PRODUCTVERSION a,b,c,0, the FileVersion string
+# a.b.c.0 and the ProductVersion string, which is the version as it is.
 nums = version.split("-", 1)[0].split(".")
 with open(ext_rc, encoding="utf-8") as f:
     rc = f.read()
@@ -98,12 +103,20 @@ rc, n1 = re.subn(
     rc,
 )
 rc, n2 = re.subn(
-    r'(?m)^(\s+VALUE "(?:FileVersion|ProductVersion)",\s+)"[0-9.]+"$',
+    r'(?m)^(\s+VALUE "FileVersion",\s+)"[0-9.]+"$',
     lambda m: m.group(1) + '"' + ".".join(nums + ["0"]) + '"',
     rc,
 )
-if n1 != 2 or n2 != 2:
-    sys.exit(f"{ext_rc}: expected 2 numeric and 2 string versions, found {n1} and {n2}")
+rc, n3 = re.subn(
+    r'(?m)^(\s+VALUE "ProductVersion",\s+)"[^"]*"$',
+    lambda m: m.group(1) + '"' + version + '"',
+    rc,
+)
+if n1 != 2 or n2 != 1 or n3 != 1:
+    sys.exit(
+        f"{ext_rc}: expected 2 numeric versions, 1 FileVersion and 1 ProductVersion, "
+        f"found {n1}, {n2} and {n3}"
+    )
 with open(ext_rc, "w", encoding="utf-8") as f:
     f.write(rc)
 

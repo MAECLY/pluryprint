@@ -61,6 +61,8 @@ If Windows says **Smart App Control** blocked the app, there is no Run anyway bu
 
 Updates are verified against Pluryprint's own signing key either way: an update that was not signed by it is refused.
 
+Which Windows files are signed, by whom and how: [Code signing policy](https://github.com/MAECLY/pluryprint/blob/main/CODE_SIGNING_POLICY.md).
+
 Pluryprint is free software under the GNU AGPL-3.0. The Windows installers include SumatraPDF (GPL-3.0); the source of both is attached to this release. The Linux AppImages also bundle system libraries under the LGPL (WebKitGTK, GTK, GLib and others); `THIRD-PARTY-NOTICES.md` inside the AppImage says where their source is.
 
 ## Español
@@ -125,5 +127,7 @@ El instalador no está firmado con un certificado de firma de código de Microso
 Si Windows dice que **Control inteligente de aplicaciones** bloqueó la app, no hay botón Ejecutar de todas formas: solo admite apps firmadas o conocidas. La única salida es desactivarlo en Seguridad de Windows, y no se puede volver a activar sin reinstalar Windows.
 
 Las actualizaciones se verifican siempre contra la clave de firma de Pluryprint: una actualización que no venga firmada por ella se rechaza.
+
+Qué archivos de Windows se firman, quién los firma y cómo: [Code signing policy (política de firma de código)](https://github.com/MAECLY/pluryprint/blob/main/CODE_SIGNING_POLICY.md).
 
 Pluryprint es software libre bajo la GNU AGPL-3.0. Los instaladores de Windows incluyen SumatraPDF (GPL-3.0); el código fuente de ambos va adjunto a esta versión. Las AppImage de Linux incluyen además bibliotecas del sistema bajo la LGPL (WebKitGTK, GTK, GLib y otras); el archivo `THIRD-PARTY-NOTICES.md` de la AppImage indica dónde está su código fuente.

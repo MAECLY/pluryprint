@@ -3,11 +3,15 @@
 //! run a release to see it broken:
 //!
 //! - `.github/workflows/release.yml` builds the six targets with no write
-//!   token and no secret, signs the update artifacts in a job that builds
-//!   nothing, and only then uploads a draft: it refuses to run without the
-//!   updater signing secret, names every asset for the computer it is for,
-//!   verifies signatures, writes SHA256SUMS and attaches the Corresponding
-//!   Source;
+//!   token and no secret, has the Windows programs and installers
+//!   Authenticode-signed by SignPath (ADR-0018) in jobs that build nothing
+//!   and alone see the SignPath token, signs the update artifacts in a job
+//!   that builds nothing, and only then uploads a draft: it refuses to run
+//!   without the updater signing secret, names every asset for the computer
+//!   it is for, verifies signatures, writes SHA256SUMS and attaches the
+//!   Corresponding Source;
+//! - `.signpath/artifact-configurations/*.xml`, the SignPath artifact
+//!   configurations, sign exactly the files the workflow sends;
 //! - every workflow pins its actions to a commit, keeps no git credentials
 //!   and asks for the least permission it needs;
 //! - `.github/workflows/release-channels.yml` moves the beta manifest forward
@@ -136,9 +140,18 @@ fn nfr_022_release_requires_signature_secret() {
         "a failed guard must stop the builds: {build}"
     );
     // The key reaches the sign job, which signs the update artifacts.
+    // ...after the Windows installers were Authenticode-signed, so the
+    // update signatures cover those bytes.
     let sign = job(&wf, "sign");
-    assert!(sign.contains("needs: [build]"), "{sign}");
+    assert!(
+        sign.contains("needs: [build, sign-windows-installers]"),
+        "{sign}"
+    );
     assert!(sign.contains("needs.build.result == 'success'"), "{sign}");
+    assert!(
+        sign.contains("needs.sign-windows-installers.result == 'success'"),
+        "{sign}"
+    );
     assert!(sign.contains("TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}"));
     assert!(sign.contains(
         "TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}"
@@ -150,7 +163,10 @@ fn nfr_022_release_requires_signature_secret() {
     // The signatures are verified against the key the app carries, and a
     // tampered artifact must fail.
     let publish = job(&wf, "publish");
-    assert!(publish.contains("needs: [build, sign]"), "{publish}");
+    assert!(
+        publish.contains("needs: [build, sign-windows-installers, sign]"),
+        "{publish}"
+    );
     assert!(publish.contains("minisign -V -p updater.pub"), "{publish}");
     assert!(
         publish.contains("['plugins']['updater']['pubkey']"),
@@ -242,7 +258,15 @@ fn nfr_022_release_jobs_have_least_privilege() {
         if name != "publish" {
             assert!(text.contains("      contents: read"), "{name}");
         }
+        // SignPath downloads the artifact it signs with the job's token.
+        assert_eq!(
+            text.contains("      actions: read"),
+            SIGNPATH_JOBS.contains(&name.as_str()),
+            "job {name}: actions: read is for the SignPath jobs only"
+        );
     }
+    // No job can mint an OIDC token.
+    assert!(!wf.contains("id-token:"), "release.yml asks for id-token");
     let publish = job(&wf, "publish");
     for forbidden in ["pnpm install", "cargo ", "tauri build", "npm "] {
         assert!(
@@ -363,7 +387,10 @@ fn release_version_sources_agree() {
 /// The Explorer extension ships in the same installer as the app, so it
 /// carries the app's version: its crate version and the VERSIONINFO Windows
 /// shows for shell_ext_win.dll (X.Y.Z.0, no pre-release suffix). 0.0.2 shipped
-/// a DLL that still said 0.0.1.0 (#63).
+/// a DLL that still said 0.0.1.0 (#63). Its ProductVersion string is the
+/// app's version itself, as tauri writes it into pluryprint.exe and the
+/// setup: SignPath signs only files whose product version is the release's
+/// (the `version` parameter of .signpath/artifact-configurations).
 #[test]
 fn release_explorer_extension_version_is_the_app_version() {
     let app = env!("CARGO_PKG_VERSION");
@@ -396,15 +423,26 @@ fn release_explorer_extension_version_is_the_app_version() {
     };
     assert_eq!(field("FILEVERSION"), format!("FILEVERSION     {commas}"));
     assert_eq!(field("PRODUCTVERSION"), format!("PRODUCTVERSION  {commas}"));
-    for key in ["VALUE \"FileVersion\"", "VALUE \"ProductVersion\""] {
-        assert!(
-            field(key).ends_with(&format!("\"{dotted}\"")),
-            "{key} is not {dotted}"
-        );
-    }
+    assert!(
+        field("VALUE \"FileVersion\"").ends_with(&format!("\"{dotted}\"")),
+        "FileVersion is not {dotted}"
+    );
+    assert!(
+        field("VALUE \"ProductVersion\"").ends_with(&format!(" \"{app}\"")),
+        "ProductVersion is not {app}: {}",
+        field("VALUE \"ProductVersion\"")
+    );
+    assert!(field("VALUE \"ProductName\"").ends_with(" \"Pluryprint\""));
+    // The guard checks both strings before anything is built.
+    let guard = job(&release_yml(), "guard");
+    assert!(guard.contains("VALUE \"FileVersion\""), "{guard}");
+    assert!(guard.contains("VALUE \"ProductVersion\""), "{guard}");
+    assert!(guard.contains("[ \"$product\" != \"$crate\" ]"), "{guard}");
 }
 
 /// The six builds, in matrix order: the bundles each makes and its label.
+/// The Windows builds only compile; bundle-windows makes their installers
+/// (WINDOWS_BUNDLES) from the Authenticode-signed programs.
 const BUILDS: [(&str, &str); 6] = [
     (
         "--target aarch64-apple-darwin --bundles app,dmg",
@@ -414,12 +452,9 @@ const BUILDS: [(&str, &str); 6] = [
         "--target x86_64-apple-darwin --bundles app,dmg",
         "apple_intel",
     ),
+    ("--target x86_64-pc-windows-msvc --no-bundle", "windows_x64"),
     (
-        "--target x86_64-pc-windows-msvc --bundles nsis",
-        "windows_x64",
-    ),
-    (
-        "--target aarch64-pc-windows-msvc --bundles nsis",
+        "--target aarch64-pc-windows-msvc --no-bundle",
         "windows_arm64",
     ),
     (
@@ -431,6 +466,27 @@ const BUILDS: [(&str, &str); 6] = [
         "linux_arm64",
     ),
 ];
+
+/// The two Windows installers bundle-windows makes, in matrix order.
+/// `--no-binary-patching` keeps `tauri bundle` from rewriting the signed
+/// pluryprint.exe, which would break its signature.
+const WINDOWS_BUNDLES: [(&str, &str); 2] = [
+    (
+        "--target x86_64-pc-windows-msvc --bundles nsis --no-binary-patching",
+        "windows_x64",
+    ),
+    (
+        "--target aarch64-pc-windows-msvc --bundles nsis --no-binary-patching",
+        "windows_arm64",
+    ),
+];
+
+/// The jobs that submit files to SignPath, the only ones that see its token.
+const SIGNPATH_JOBS: [&str; 2] = ["sign-windows-binaries", "sign-windows-installers"];
+
+/// The SignPath action, pinned to v3.2.
+const SIGNPATH_ACTION: &str =
+    "uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2";
 
 /// Every latest.json key a release serves, with the label of the build that
 /// makes its update artifact and the artifact's extension. A Linux build
@@ -487,6 +543,24 @@ fn nfr_070_release_builds_every_platform_with_its_own_asset_names() {
     );
     assert!(build.contains("pnpm tauri build $ARGS --ci"));
     assert!(build.contains("--label \"$LABEL\""));
+    let bundle = job(&release_yml(), "bundle-windows");
+    for (args, label) in WINDOWS_BUNDLES {
+        let at = bundle
+            .find(&format!("args: '{args}'"))
+            .unwrap_or_else(|| panic!("bundle-windows lacks {args}"));
+        assert!(bundle[at..].contains(&format!("label: {label}")), "{label}");
+        assert!(
+            BUILDS.iter().any(|(_, l)| *l == label),
+            "{label} is bundled from no build"
+        );
+    }
+    assert_eq!(
+        bundle.matches("\n            label: ").count(),
+        WINDOWS_BUNDLES.len(),
+        "{bundle}"
+    );
+    assert!(bundle.contains("pnpm tauri bundle $ARGS --ci"), "{bundle}");
+    assert!(bundle.contains("--label \"$LABEL\""), "{bundle}");
     // The labels and the manifest keys are the release tools' own table.
     let tools = read("scripts/release/release_tools.py");
     for (key, label, ext) in UPDATES {
@@ -530,8 +604,18 @@ fn release_asset_names_never_collide() {
             assert!(seen.insert(name.clone()), "two builds would upload {name}");
         }
     }
-    // Each build uploads under its own artifact name too.
+    // Each build uploads under its own artifact name too; the Windows
+    // installers under the same names, once signed.
     assert!(job(&release_yml(), "build").contains("name: unsigned-${{ matrix.label }}"));
+    let installers = job(&release_yml(), "sign-windows-installers");
+    for label in ["windows_x64", "windows_arm64"] {
+        assert!(
+            installers.contains(&format!(
+                "name: unsigned-{label}\n          path: signed/Pluryprint_*_{label}.exe\n"
+            )),
+            "{installers}"
+        );
+    }
 }
 
 /// Decision D2: no certificates, so the release notes say how to get past
@@ -557,6 +641,19 @@ fn d2_release_notes_explain_gatekeeper_and_smartscreen_in_en_and_es() {
         "linux_arm64",
     ] {
         assert!(notes.contains(needle), "release notes lack {needle:?}");
+    }
+    // SignPath Foundation: the download page names and links the code
+    // signing policy, in both languages (ADR-0018).
+    let policy_link =
+        "](https://github.com/MAECLY/pluryprint/blob/main/CODE_SIGNING_POLICY.md)";
+    for (lang, section) in [
+        ("English", notes.split("## Español").next().unwrap()),
+        ("Español", notes.split("## Español").nth(1).expect("Spanish section")),
+    ] {
+        assert!(
+            section.contains("[Code signing policy") && section.contains(policy_link),
+            "{lang} release notes lack the Code signing policy link"
+        );
     }
     let publish = job(&release_yml(), "publish");
     assert!(publish.contains(".github/release-notes.md > release-notes.md"));
@@ -785,10 +882,13 @@ fn nfr_027_releases_attach_the_corresponding_source() {
     // The commit comes from the fetch script, so the two cannot drift.
     assert!(publish.contains("SOURCE_COMMIT"));
     assert!(publish.contains("scripts/fetch-sumatrapdf.sh"));
-    // And the Windows builds really fetch SumatraPDF and the DLLs.
+    // And the Windows builds really fetch SumatraPDF and the DLLs, and the
+    // installers carry the SumatraPDF the fetch script verified.
     let build = job(&release_yml(), "build");
     assert!(build.contains("./scripts/fetch-sumatrapdf.ps1 -Arch $env:ARCH"));
     assert!(build.contains("./scripts/build-shell-ext.ps1 -Arch all"));
+    let bundle = job(&release_yml(), "bundle-windows");
+    assert!(bundle.contains("./scripts/fetch-sumatrapdf.ps1 -Arch $env:ARCH"));
 }
 
 /// NFR-070: the x64 and ARM64 installers each carry both Explorer DLLs, so
@@ -933,13 +1033,13 @@ fn nfr_027_linux_builds_record_the_appimage_libraries_sources() {
     assert!(read("scripts/licenses/notices-header.md").contains("_appimage-sources.txt"));
 }
 
-/// NFR-006: the installer size is measured on every Windows release build;
-/// CI builds no installer.
+/// NFR-006: the installer size is measured on every Windows installer the
+/// release bundles; CI builds no installer.
 #[test]
 fn nfr_006_installer_size_is_measured_against_the_budget() {
-    let build = job(&release_yml(), "build");
-    assert!(build.contains("Installer size budget (NFR-006)"));
-    assert!(build.contains("$budget = 20MB"));
+    let bundle = job(&release_yml(), "bundle-windows");
+    assert!(bundle.contains("Installer size budget (NFR-006)"));
+    assert!(bundle.contains("$budget = 20MB"));
     let ci = read(".github/workflows/ci.yml");
     assert!(!ci.contains("tauri build"), "ci.yml builds no bundle");
 }
@@ -1541,7 +1641,17 @@ fn release_bump_version_script_keeps_the_sources_in_step() {
     assert!(ext_lock.contains("name = \"pluryprint-shellext\"\nversion = \"9.8.7-beta.1\""));
     let rc = std::fs::read_to_string(root.join("shell-ext-win/res/shellext.rc")).unwrap();
     assert_eq!(rc.matches(" 9,8,7,0\n").count(), 2, "{rc}");
-    assert_eq!(rc.matches("\"9.8.7.0\"").count(), 2, "{rc}");
+    // FileVersion is four numbers; ProductVersion is the version as it is,
+    // the pre-release suffix included, as in pluryprint.exe (SignPath).
+    assert_eq!(rc.matches("\"9.8.7.0\"").count(), 1, "{rc}");
+    assert!(
+        rc.contains("VALUE \"FileVersion\",      \"9.8.7.0\"\n"),
+        "{rc}"
+    );
+    assert!(
+        rc.contains("VALUE \"ProductVersion\",   \"9.8.7-beta.1\"\n"),
+        "{rc}"
+    );
 
     for bad in ["1.2", "v1.2.3", "1.2.3-", "01.2.3"] {
         let out = run(bad);
@@ -1563,4 +1673,499 @@ fn install_dialog_paid_notice_matches_what_the_landing_quotes() {
         dialog["install"]["paid"],
         "This component may cost money in the Microsoft Store."
     );
+}
+
+/// ADR-0018: the Windows path of the release. The builds compile only, the
+/// programs are signed in one request, bundled from the signed copies, the
+/// installers signed in a second request, and only then does minisign sign
+/// them and publish upload them. Every job of that chain runs on a
+/// GitHub-hosted runner (SignPath requires it for open-source projects), and
+/// runs on workflow_dispatch too, past the skipped guard.
+#[test]
+fn adr_0018_windows_signing_jobs_run_in_order() {
+    let wf = release_yml();
+    let names = job_names(&wf);
+    for name in [
+        "sign-windows-binaries",
+        "bundle-windows",
+        "sign-windows-installers",
+    ] {
+        assert!(names.iter().any(|n| n == name), "no job {name}: {names:?}");
+    }
+    for (name, needs) in [
+        ("sign-windows-binaries", "build"),
+        ("bundle-windows", "sign-windows-binaries"),
+        ("sign-windows-installers", "bundle-windows"),
+    ] {
+        let text = job(&wf, name);
+        assert!(text.contains(&format!("    needs: [{needs}]\n")), "{text}");
+        assert!(
+            text.contains(&format!(
+                "    if: ${{{{ !cancelled() && needs.{needs}.result == 'success' }}}}\n"
+            )),
+            "{name} must run after {needs} succeeded, on a dispatch too: {text}"
+        );
+        assert!(text.contains("    runs-on: windows-latest\n"), "{text}");
+    }
+    // The Windows builds stage the programs to sign, not installers.
+    let build = job(&wf, "build");
+    let all = steps(&build);
+    let step = |name: &str| {
+        all.iter()
+            .find(|s| s.contains(&format!("name: {name}")))
+            .unwrap_or_else(|| panic!("build has no step {name}"))
+            .clone()
+    };
+    for name in [
+        "Build (update artifacts signed with a throwaway key)",
+        "Stage the release files",
+        "Upload the unsigned files",
+    ] {
+        assert!(
+            step(name).contains("if: ${{ !startsWith(matrix.platform, 'windows') }}"),
+            "{name} must skip Windows"
+        );
+    }
+    let compile = step("Compile (Windows, bundled later from the signed programs)");
+    assert!(compile.contains("if: startsWith(matrix.platform, 'windows')"));
+    assert!(compile.contains("pnpm tauri build $ARGS --ci"));
+    assert!(!compile.contains("TAURI_SIGNING"), "{compile}");
+    let upload = step("Upload the programs to sign (Windows)");
+    assert!(upload.contains("name: windows-binaries-${{ matrix.label }}"));
+    // Each signed program must carry ProductName Pluryprint and the release
+    // version, or SignPath refuses the request: checked on every build.
+    let stage = step("Stage the programs to sign (Windows)");
+    for needle in [
+        "if ($env:ARCH -eq 'x64')",
+        "$info.ProductName -ne 'Pluryprint'",
+        "$info.ProductVersion -ne $version",
+    ] {
+        assert!(stage.contains(needle), "{needle}: {stage}");
+    }
+    let binaries = job(&wf, "sign-windows-binaries");
+    assert!(binaries.contains("pattern: windows-binaries-windows_*"));
+    assert!(binaries.contains("name: windows-binaries-signed"));
+    assert!(binaries.contains("enabled: ${{ steps.mode.outputs.enabled }}"));
+    let bundle = job(&wf, "bundle-windows");
+    assert!(bundle.contains("name: windows-binaries-signed"));
+    assert!(bundle.contains("SIGNED: ${{ needs.sign-windows-binaries.outputs.enabled }}"));
+    assert!(bundle.contains("name: windows-installer-${{ matrix.label }}"));
+    let installers = job(&wf, "sign-windows-installers");
+    assert!(installers.contains("pattern: windows-installer-*"));
+    // "unsigned-" there means "no update signature yet", the names the
+    // minisign job and publish read for every platform.
+    for consumer in ["sign", "publish"] {
+        assert!(
+            job(&wf, consumer).contains("pattern: unsigned-*"),
+            "{consumer}"
+        );
+    }
+}
+
+/// ADR-0018: the SignPath API token is a secret of exactly two steps, the
+/// ones that submit a signing request, through the pinned SignPath action's
+/// `api-token` input, in jobs that see no other secret.
+#[test]
+fn adr_0018_signpath_token_reaches_only_the_signpath_steps() {
+    let wf = release_yml();
+    assert_eq!(wf.matches("secrets.SIGNPATH_API_TOKEN").count(), 2, "{wf}");
+    for name in job_names(&wf) {
+        let text = job(&wf, &name);
+        let with_token: Vec<String> = steps(&text)
+            .into_iter()
+            .filter(|s| s.contains("SIGNPATH_API_TOKEN"))
+            .collect();
+        if !SIGNPATH_JOBS.contains(&name.as_str()) {
+            assert!(with_token.is_empty(), "job {name} sees the SignPath token");
+            continue;
+        }
+        assert_eq!(with_token.len(), 1, "{text}");
+        let step = &with_token[0];
+        assert!(step.contains(SIGNPATH_ACTION), "{step}");
+        assert!(
+            step.contains("\n          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}\n"),
+            "{step}"
+        );
+        assert!(
+            !step.contains("env:"),
+            "the token goes to the action only: {step}"
+        );
+        // That is the only secret the job reads.
+        assert_eq!(text.matches("secrets.").count(), 1, "{text}");
+        assert!(!text.contains("\n    env:"), "{text}");
+    }
+    // bundle-windows reads no secret at all: its update signature is made
+    // with a throwaway key, like the builds'.
+    let bundle = job(&wf, "bundle-windows");
+    assert!(!bundle.contains("secrets."), "{bundle}");
+    assert!(bundle.contains("pnpm tauri signer generate --ci --force -p \"$pass\" -w \"$key\""));
+    assert!(bundle.contains("rm -f \"$key\" \"$key.pub\""));
+}
+
+/// ADR-0018: the signing jobs and bundle-windows compile nothing: the
+/// signed bytes are the ones the builds made, and `tauri bundle` neither
+/// patches pluryprint.exe (`--no-binary-patching`) nor signs anything (no
+/// signCommand or certificate in any tauri config), so the signatures
+/// survive into the installers.
+#[test]
+fn adr_0018_signing_and_bundling_jobs_build_no_rust() {
+    let wf = release_yml();
+    for name in SIGNPATH_JOBS.iter().copied().chain(["bundle-windows"]) {
+        let text = job(&wf, name);
+        for forbidden in ["cargo ", "tauri build", "build-shell-ext"] {
+            assert!(!text.contains(forbidden), "{name} runs {forbidden}: {text}");
+        }
+    }
+    for name in SIGNPATH_JOBS {
+        let text = job(&wf, name);
+        for forbidden in ["actions/checkout", "pnpm ", "tauri bundle"] {
+            assert!(!text.contains(forbidden), "{name} runs {forbidden}");
+        }
+    }
+    let bundle = job(&wf, "bundle-windows");
+    assert!(bundle.contains("pnpm tauri bundle $ARGS --ci"), "{bundle}");
+    assert_eq!(
+        bundle.matches("--no-binary-patching'").count(),
+        2,
+        "{bundle}"
+    );
+    let dir = repo().join("src-tauri");
+    let mut confs = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        if file.starts_with("tauri") && file.ends_with(".json") {
+            confs += 1;
+            let text = std::fs::read_to_string(&path).unwrap();
+            for key in ["signCommand", "certificateThumbprint"] {
+                assert!(!text.contains(key), "{file} sets {key}");
+            }
+        }
+    }
+    assert!(confs >= 2, "no tauri*.conf.json found");
+    // The installer holds, byte for byte, the programs that were signed,
+    // and with signing on, their signatures and SumatraPDF's author's.
+    for needle in [
+        "& 7z x -y \"-o$out\" $exe.FullName",
+        "'pluryprint.exe'                           = \"signed/$env:LABEL/pluryprint.exe\"",
+        "'resources/shellext/x64/shell_ext_win.dll'   = 'signed/shellext/x64/shell_ext_win.dll'",
+        "'resources/shellext/arm64/shell_ext_win.dll' = 'signed/shellext/arm64/shell_ext_win.dll'",
+        "'resources/sumatrapdf/SumatraPDF.exe'      = 'src-tauri/resources/sumatrapdf/SumatraPDF.exe'",
+        "foreach ($f in 'pluryprint-cli.exe', 'pluryprint-bridge.exe')",
+        "(Get-FileHash $packed).Hash -ne (Get-FileHash $same[$rel]).Hash",
+    ] {
+        assert!(bundle.contains(needle), "bundle-windows lacks {needle:?}");
+    }
+    let signatures = steps(&bundle)
+        .into_iter()
+        .find(|s| s.contains("name: Installer signatures (Windows)"))
+        .expect("bundle-windows checks the packed signatures");
+    for needle in [
+        "if: env.SIGNED == 'true'",
+        "Get-AuthenticodeSignature",
+        "'*SignPath Foundation*'",
+        "'*Krzysztof Kowalczyk*'",
+        "$sig.Status -ne 'Valid'",
+    ] {
+        assert!(signatures.contains(needle), "{needle}: {signatures}");
+    }
+}
+
+/// ADR-0018: signing is on only for a tag push in a repository that names
+/// its SignPath organization; otherwise (a dispatch, a fork, a pending
+/// application) both jobs pass the files through unchanged and warn. With
+/// signing on, every file SignPath returns must be validly signed by
+/// SignPath Foundation and timestamped, or the release stops.
+#[test]
+fn adr_0018_signing_jobs_gate_on_the_configuration_and_verify_every_signature() {
+    let wf = release_yml();
+    for (name, config) in [
+        ("sign-windows-binaries", "windows-binaries"),
+        ("sign-windows-installers", "windows-installers"),
+    ] {
+        let text = job(&wf, name);
+        let all = steps(&text);
+        let step = |needle: &str| {
+            all.iter()
+                .find(|s| s.contains(needle))
+                .unwrap_or_else(|| panic!("{name} has no step with {needle}"))
+                .clone()
+        };
+        let mode = step("name: Signing mode");
+        for needle in [
+            "id: mode",
+            "EVENT: ${{ github.event_name }}",
+            "ORGANIZATION: ${{ vars.SIGNPATH_ORGANIZATION_ID }}",
+            "if [ \"$EVENT\" = push ] && [ -n \"$ORGANIZATION\" ]; then",
+            "[[ \"$version\" =~ $semver ]]",
+            "echo \"enabled=true\" >> \"$GITHUB_OUTPUT\"",
+            "echo \"enabled=false\" >> \"$GITHUB_OUTPUT\"",
+            "::warning::The Windows",
+            "not Authenticode-signed",
+        ] {
+            assert!(mode.contains(needle), "{name}: {needle}: {mode}");
+        }
+        let upload = step("id: upload");
+        assert!(upload.contains("if: steps.mode.outputs.enabled == 'true'"));
+        assert!(upload.contains("uses: actions/upload-artifact@"));
+        let submit = step(SIGNPATH_ACTION);
+        for needle in [
+            "if: steps.mode.outputs.enabled == 'true'",
+            "organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}",
+            "project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'pluryprint' }}",
+            "signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}",
+            &format!("artifact-configuration-slug: {config}\n"),
+            "github-artifact-id: ${{ steps.upload.outputs.artifact-id }}",
+            "version: \"${{ steps.mode.outputs.version }}\"",
+            "wait-for-completion: true",
+            "wait-for-completion-timeout-in-seconds: 7200",
+            "output-artifact-directory: signed",
+        ] {
+            assert!(submit.contains(needle), "{name}: {needle}: {submit}");
+        }
+        let passthrough = step("through unsigned");
+        assert!(passthrough.contains("if: steps.mode.outputs.enabled != 'true'"));
+        assert!(passthrough.contains("cp -R to-sign signed"));
+        let check = step("name: Check the Authenticode signatures");
+        for needle in [
+            "if: steps.mode.outputs.enabled == 'true'",
+            "Get-AuthenticodeSignature -LiteralPath $file.FullName",
+            "$sig.Status -ne 'Valid'",
+            "$subject -notlike '*SignPath Foundation*'",
+            "$null -ne $sig.TimeStamperCertificate",
+            "if ($bad) { exit 1 }",
+        ] {
+            assert!(check.contains(needle), "{name}: {needle}: {check}");
+        }
+        // The check reads what the action wrote, and runs before anything
+        // is uploaded for the next job.
+        let order: Vec<usize> = [
+            "name: Signing mode",
+            SIGNPATH_ACTION,
+            "name: Check the Authenticode signatures",
+        ]
+        .iter()
+        .map(|n| all.iter().position(|s| s.contains(n)).unwrap())
+        .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{name}: {order:?}");
+        let last_upload = all
+            .iter()
+            .rposition(|s| s.contains("uses: actions/upload-artifact@"))
+            .unwrap();
+        assert!(order[2] < last_upload, "{name}");
+    }
+}
+
+/// The SignPath artifact configurations (the repository holds their source;
+/// the SignPath project holds a copy): well-formed, the `version` parameter
+/// declared, every signed file named with ProductName Pluryprint and the
+/// release's version, nothing but this project's own programs (SumatraPDF
+/// ships as its author signed it), and exactly the files the workflow sends.
+#[test]
+fn adr_0018_signpath_artifact_configurations_sign_only_our_files() {
+    let wf = release_yml();
+    let mut seen = Vec::new();
+    for (config, job_name) in [
+        ("windows-binaries", "sign-windows-binaries"),
+        ("windows-installers", "sign-windows-installers"),
+    ] {
+        let rel = format!(".signpath/artifact-configurations/{config}.xml");
+        let xml = read(&rel);
+        let tags = xml_tags(&xml).unwrap_or_else(|e| panic!("{rel} is not well-formed: {e}"));
+        assert_eq!(tags[0].0, "artifact-configuration", "{rel}");
+        assert!(
+            tags[0]
+                .1
+                .contains("xmlns=\"http://signpath.io/artifact-configuration/v1\""),
+            "{rel}"
+        );
+        assert!(
+            tags.iter().any(|(name, attrs)| name == "parameter"
+                && attrs.contains("name=\"version\"")
+                && attrs.contains("required=\"true\"")),
+            "{rel} does not declare the version parameter"
+        );
+        assert_eq!(
+            tags.iter().filter(|(n, _)| n == "zip-file").count(),
+            1,
+            "{rel}: upload-artifact uploads a zip"
+        );
+        assert!(
+            !xml.to_lowercase().contains("sumatra"),
+            "{rel} names SumatraPDF"
+        );
+        assert!(!xml.contains("**"), "{rel}: no recursive wildcard");
+        for (name, _) in &tags {
+            assert!(
+                [
+                    "artifact-configuration",
+                    "parameters",
+                    "parameter",
+                    "zip-file",
+                    "pe-file",
+                    "authenticode-sign"
+                ]
+                .contains(&name.as_str()),
+                "{rel}: unexpected element {name}"
+            );
+        }
+        let pe: Vec<&String> = tags
+            .iter()
+            .filter(|(n, _)| n == "pe-file")
+            .map(|(_, a)| a)
+            .collect();
+        assert!(!pe.is_empty(), "{rel}");
+        assert_eq!(
+            tags.iter()
+                .filter(|(n, _)| n == "authenticode-sign")
+                .count(),
+            pe.len(),
+            "{rel}: every file, and only those, is signed"
+        );
+        let text = job(&wf, job_name);
+        for attrs in pe {
+            assert!(
+                attrs.contains("product-name=\"Pluryprint\""),
+                "{rel}: {attrs}"
+            );
+            assert!(
+                attrs.contains("product-version=\"${version}\""),
+                "{rel}: {attrs}"
+            );
+            assert!(!attrs.contains("max-matches"), "{rel}: {attrs}");
+            assert!(!attrs.contains("min-matches"), "{rel}: {attrs}");
+            let path = attrs
+                .split("path=\"")
+                .nth(1)
+                .and_then(|r| r.split('"').next())
+                .unwrap_or_else(|| panic!("{rel}: a pe-file without a path"));
+            // The workflow checks for each of these files.
+            let checked = if config == "windows-binaries" {
+                format!("'{path}'")
+            } else {
+                path.replace("Pluryprint_*_", "'Pluryprint_*_")
+                    .replace(".exe", ".exe'")
+            };
+            assert!(text.contains(&checked), "{job_name} does not check {path}");
+            seen.push(path.to_string());
+        }
+    }
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            "Pluryprint_*_windows_arm64.exe",
+            "Pluryprint_*_windows_x64.exe",
+            "shellext/arm64/shell_ext_win.dll",
+            "shellext/x64/shell_ext_win.dll",
+            "windows_arm64/pluryprint-bridge.exe",
+            "windows_arm64/pluryprint-cli.exe",
+            "windows_arm64/pluryprint.exe",
+            "windows_x64/pluryprint-bridge.exe",
+            "windows_x64/pluryprint-cli.exe",
+            "windows_x64/pluryprint.exe",
+        ]
+    );
+}
+
+/// The elements of an XML document in order, as (name, attribute text),
+/// after checking that it is well-formed enough for SignPath's parser: one
+/// root, every element closed in order, quoted attributes, comments and the
+/// declaration skipped. No DTDs or CDATA (the configurations need neither).
+fn xml_tags(xml: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    let mut open: Vec<String> = Vec::new();
+    let mut roots = 0;
+    let mut rest = xml.trim_start_matches('\u{feff}');
+    loop {
+        let Some(lt) = rest.find('<') else {
+            if !rest.trim().is_empty() {
+                return Err(format!("text outside the root: {}", rest.trim()));
+            }
+            break;
+        };
+        if !rest[..lt].trim().is_empty() && open.is_empty() {
+            return Err(format!("text outside the root: {}", rest[..lt].trim()));
+        }
+        rest = &rest[lt..];
+        if let Some(r) = rest.strip_prefix("<!--") {
+            let end = r.find("-->").ok_or("an unclosed comment")?;
+            if r[..end].contains("--") {
+                return Err("`--` inside a comment".into());
+            }
+            rest = &r[end + 3..];
+            continue;
+        }
+        if let Some(r) = rest.strip_prefix("<?") {
+            if !out.is_empty() || roots > 0 {
+                return Err("a declaration after the root".into());
+            }
+            rest = &r[r.find("?>").ok_or("an unclosed declaration")? + 2..];
+            continue;
+        }
+        if rest.starts_with("<!") {
+            return Err("DTD or CDATA".into());
+        }
+        let end = rest.find('>').ok_or("an unclosed tag")?;
+        let tag = &rest[1..end];
+        rest = &rest[end + 1..];
+        if let Some(name) = tag.strip_prefix('/') {
+            let name = name.trim();
+            match open.pop() {
+                Some(o) if o == name => {}
+                o => return Err(format!("</{name}> closes {o:?}")),
+            }
+            continue;
+        }
+        let self_closing = tag.ends_with('/');
+        let tag = tag.trim_end_matches('/');
+        let (name, attrs) = tag.split_once(char::is_whitespace).unwrap_or((tag, ""));
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':')
+        {
+            return Err(format!("bad element name {name:?}"));
+        }
+        if attrs.matches('"').count() % 2 != 0 || attrs.contains('<') {
+            return Err(format!("bad attributes on {name}: {attrs}"));
+        }
+        if open.is_empty() {
+            roots += 1;
+            if roots > 1 {
+                return Err(format!("a second root {name}"));
+            }
+        }
+        out.push((name.to_string(), attrs.trim().to_string()));
+        if !self_closing {
+            open.push(name.to_string());
+        }
+    }
+    if let Some(o) = open.last() {
+        return Err(format!("<{o}> is never closed"));
+    }
+    if out.is_empty() {
+        return Err("no root element".into());
+    }
+    Ok(out)
+}
+
+/// The checker above refuses what it should, so a broken configuration
+/// cannot pass the test that uses it.
+#[test]
+fn xml_tags_refuses_malformed_documents() {
+    assert!(xml_tags("<a><b x=\"1\"/></a>").is_ok());
+    assert!(xml_tags("<?xml version=\"1.0\"?>\n<!-- c --><a/>").is_ok());
+    for bad in [
+        "<a><b></a>",
+        "<a>",
+        "<a/><b/>",
+        "<a x=\"1></a>",
+        "<a><!-- x -- y --></a>",
+        "text<a/>",
+        "",
+        "<a></b>",
+    ] {
+        assert!(xml_tags(bad).is_err(), "{bad:?} was accepted");
+    }
 }

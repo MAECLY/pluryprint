@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath artifact configuration "windows-installers" (second signing pass).
+
+  This file is the source of truth: the SignPath project's artifact
+  configuration with the slug `windows-installers` is a copy of it, pasted by
+  a maintainer. Change both together (docs/07-build-and-release/releasing.md).
+
+  Input: the `windows-installers-to-sign` artifact of
+  .github/workflows/release.yml (job sign-windows-installers), a zip with
+  exactly the two staged NSIS installers:
+
+    Pluryprint_<version>_windows_x64.exe
+    Pluryprint_<version>_windows_arm64.exe
+
+  SignPath cannot sign inside an NSIS installer, so the programs it installs
+  were signed in the first pass (windows-binaries.xml) before it was built.
+  The `*` stands only for the version (it does not cross a folder, and each
+  pattern must match exactly one file). Each installer must carry ProductName
+  "Pluryprint" and the release's ProductVersion, passed by the workflow as the
+  `version` parameter (the tag without its leading `v`).
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="Pluryprint_*_windows_x64.exe" product-name="Pluryprint" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+    <pe-file path="Pluryprint_*_windows_arm64.exe" product-name="Pluryprint" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

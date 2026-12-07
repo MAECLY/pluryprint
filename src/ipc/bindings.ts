@@ -864,7 +864,11 @@ executable?: string | null;
  * The package this build was bundled as, from Tauri's own stamp
  * (`tauri::utils::platform::bundle_type`): `"appimage"`, `"deb"`,
  * `"rpm"`, `"nsis"`, `"msi"` or `"app"`; `None` for a build that was
- * not bundled (`cargo run`). The updater reads the same stamp.
+ * not bundled (`cargo run`) and for Windows release builds, whose
+ * executables are signed before the installer is packed and so are
+ * bundled unpatched (`tauri bundle --no-binary-patching`, ADR-0018).
+ * The updater reads the same stamp and falls back to its
+ * `{os}-{arch}` key when it is absent.
  */
 bundle_type?: string | null }
 /**

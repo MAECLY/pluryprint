@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath artifact configuration "windows-binaries" (first signing pass).
+
+  This file is the source of truth: the SignPath project's artifact
+  configuration with the slug `windows-binaries` is a copy of it, pasted by a
+  maintainer. Change both together (docs/07-build-and-release/releasing.md).
+
+  Input: the `windows-binaries-to-sign` artifact of .github/workflows/release.yml
+  (job sign-windows-binaries), a zip with exactly these eight files, all built
+  from this repository:
+
+    windows_x64/   pluryprint.exe, pluryprint-cli.exe, pluryprint-bridge.exe
+    windows_arm64/ pluryprint.exe, pluryprint-cli.exe, pluryprint-bridge.exe
+    shellext/x64/shell_ext_win.dll, shellext/arm64/shell_ext_win.dll
+
+  Every file is named explicitly (min-matches and max-matches default to 1, so
+  a missing or extra copy fails the request) and must carry ProductName
+  "Pluryprint" and the release's ProductVersion, passed by the workflow as the
+  `version` parameter (the tag without its leading `v`). Nothing else is
+  signed: third-party programs the installer carries are never uploaded
+  (they ship as their authors signed them).
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="windows_x64/pluryprint.exe" product-name="Pluryprint" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+    <pe-file path="windows_x64/pluryprint-cli.exe" product-name="Pluryprint" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+    <pe-file path="windows_x64/pluryprint-bridge.exe" product-name="Pluryprint" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+    <pe-file path="windows_arm64/pluryprint.exe" product-name="Pluryprint" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+    <pe-file path="windows_arm64/pluryprint-cli.exe" product-name="Pluryprint" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+    <pe-file path="windows_arm64/pluryprint-bridge.exe" product-name="Pluryprint" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+    <pe-file path="shellext/x64/shell_ext_win.dll" product-name="Pluryprint" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+    <pe-file path="shellext/arm64/shell_ext_win.dll" product-name="Pluryprint" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>
