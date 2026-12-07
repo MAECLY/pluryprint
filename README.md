@@ -52,6 +52,7 @@ Free · No account · No telemetry · AGPL-3.0
 - [Integrations](#integrations)
 - [Supported files](#supported-files)
 - [Privacy](#privacy)
+- [Code signing policy](#code-signing-policy)
 - [What it doesn't do yet](#what-it-doesnt-do-yet)
 - [FAQ](#faq)
 - [Build from source](#build-from-source)
@@ -199,7 +200,8 @@ system theme · in English and Spanish.
 Get the installer for your computer from the
 **[latest release](https://github.com/MAECLY/pluryprint/releases/latest)**, or
 from the [website’s download section](https://pluryprint.maecly.com/en/#status),
-which always links the current files.
+which always links the current files. How the Windows files are signed, and
+by whom: [Code signing policy](#code-signing-policy).
 
 | Computer                                | File                  | Notes                                                                                                          |
 | --------------------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------- |
@@ -358,6 +360,22 @@ traffic is the update check (at startup, at most once a day, or from About), an
 update download you start, and a missing-tool install you confirm. Finding
 printers (mDNS) stays on your local network, and print output goes only to the
 printer you chose. See [privacy.md](./docs/09-legal/privacy.md).
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate
+by [SignPath Foundation](https://signpath.org).
+
+The Windows app, its command-line tool, the browser bridge, the Explorer
+extension and the installers are to be signed by the SignPath Foundation,
+which Windows will show as the publisher; the project has applied, and until
+it is accepted the Windows files are unsigned. SumatraPDF ships with its
+author's own signature. Committers and reviewers are the
+[members of the MAECLY organization](https://github.com/orgs/MAECLY/people),
+and every signing request is approved by one of its
+[owners](https://github.com/orgs/MAECLY/people?query=role%3Aowner). What is
+signed, what is not, and what network traffic the app causes:
+[CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md).
 
 ## What it doesn't do yet
 

@@ -11,6 +11,10 @@ draft release on tag, no Apple Developer ID and no Windows code-signing
 certificate, separate Apple silicon and Intel downloads, Windows x64 and ARM64
 installers, a beta channel. Linux x64 and ARM64 (an AppImage and a `.deb`
 each) joined in 0.0.5, as a preview ([installer-linux.md](./installer-linux.md)).
+Since ADR-0018 (2026-12-07) the Windows binaries and installers are
+Authenticode-signed through the SignPath Foundation once the project is
+accepted and section 2.1 is done; until then the same pipeline publishes them
+unsigned and says so in a warning.
 
 Where things stand on 2026-10-10:
 
@@ -73,10 +77,22 @@ Settings → Secrets and variables → Actions → **Repository secrets**:
 | `TAURI_SIGNING_PRIVATE_KEY` | the **contents** of `~/.maecly/updater.key`, not its path | for every tag build. The `guard` job stops one without it. Only one step of the `sign` job reads it (section 5) |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | the key's password | yes. ADR-0008: release keys have a password, because a passwordless key can leave a Windows build waiting at Tauri's password prompt (Windows has no empty environment variables). Versorium's empty password did build on `windows-latest` through tauri-action, but this project's rule stands |
 
-`GITHUB_TOKEN` is provided by Actions; do not create it. No other secret is
-used: there is no Apple or Microsoft certificate (decision D2). Adding them
-later is a workflow change, described in `code-signing.md`; it does not replace
-the minisign key.
+| `SIGNPATH_API_TOKEN` | the API token of the SignPath user that submits signing requests (section 2.1) | only for Windows Authenticode signing, and only read when `SIGNPATH_ORGANIZATION_ID` (below) is set. Only the SignPath step of `sign-windows-binaries` and `sign-windows-installers` reads it |
+
+`GITHUB_TOKEN` is provided by Actions; do not create it. There is no Apple
+certificate (decision D2). The Windows signing key is not a secret of this
+repository: it stays in SignPath's HSM (ADR-0018). Neither replaces the
+minisign key.
+
+Settings → Secrets and variables → Actions → **Repository variables** (not
+secrets: they are not sensitive, and the workflow's `if:` conditions read
+them):
+
+| Variable | Value | Effect |
+|---|---|---|
+| `SIGNPATH_ORGANIZATION_ID` | the SignPath organization ID | **the switch**: empty or unset, the signing jobs pass the Windows files through unsigned and warn |
+| `SIGNPATH_PROJECT_SLUG` | `pluryprint` | optional; the workflow defaults to it |
+| `SIGNPATH_SIGNING_POLICY_SLUG` | `release-signing` | optional; the workflow defaults to it |
 
 Repository settings:
 
@@ -86,6 +102,43 @@ Repository settings:
 | Visibility | **public, at the first stable release** (D1) | until then anonymous downloads of `latest.json` and the installers answer 404, so no installed copy can update and the landing page cannot link the files |
 | Rules → Rulesets → tag rule for `v*` (restrict creation and deletion to maintainers) | recommended | a pushed tag starts a release build. On the free plan, rulesets on a private repository are not available; they are once it is public |
 | Environments | none needed | the draft is the human gate: nothing is published until a person publishes it. A `release` environment that holds the two signing secrets and is required by the `sign` job would also keep them from any other workflow; it is optional |
+
+### 2.1 One-time setup of Windows code signing (SignPath)
+
+[ADR-0018](../adr/0018-windows-code-signing-signpath-foundation.md). Until
+these steps are done the pipeline runs in passthrough (section 5) and releases
+keep working, unsigned.
+
+1. **Apply** at <https://signpath.org/apply> with the repository URL, the
+   licence (AGPL-3.0), the releases page and a description of what is signed
+   (the Windows `.exe` and `.dll` files and the NSIS installers). The
+   Foundation checks the project's reputation; expect weeks. Before applying,
+   make sure the project meets its terms (<https://signpath.org/terms>): no
+   proprietary component, no commercial dual licensing, the
+   [code signing policy](../../CODE_SIGNING_POLICY.md) linked from the README
+   and from the landing's home and download section.
+2. **MFA** on GitHub and on SignPath for every team member: committers,
+   reviewers and approvers ([`CODE_SIGNING_POLICY.md`](../../CODE_SIGNING_POLICY.md)
+   lists the roles).
+3. After acceptance, in the SignPath organization: add the predefined
+   **trusted build system "GitHub.com"** and link it to the `pluryprint`
+   project. Origin verification then accepts only requests made by this
+   repository's workflows on GitHub-hosted runners.
+4. **Signing policy** `release-signing` (the Foundation certificate): require
+   origin verification, restrict it to tags `refs/tags/v*`, manual approval by
+   an approver (the Foundation requires it for every release), and the
+   submitter is the CI user whose token goes into `SIGNPATH_API_TOKEN`.
+5. **Artifact configurations**: create `windows-binaries` and
+   `windows-installers` in the project, pasting the XML of
+   `.signpath/artifact-configurations/windows-binaries.xml` and
+   `windows-installers.xml`. The repository copy is the reviewed one; when it
+   changes, paste it again.
+6. **Repository settings**: the `SIGNPATH_API_TOKEN` secret and the
+   `SIGNPATH_*` variables of section 2. Setting `SIGNPATH_ORGANIZATION_ID` is
+   what turns signing on.
+7. Cut a beta tag (section 4) and approve both requests; check the result
+   with section 6. Only after a signed release is verified is the SmartScreen
+   notice in `.github/release-notes.md` rewritten (section 7).
 
 ## 3. The channels
 
@@ -137,8 +190,10 @@ git push origin main v0.2.0
 `bump-version.sh` writes `src-tauri/Cargo.toml`, the `pluryprint` entry of
 `src-tauri/Cargo.lock` and `package.json`, and the Explorer extension's
 version: `shell-ext-win/Cargo.toml`, its `Cargo.lock` entry and the
-VERSIONINFO in `shell-ext-win/res/shellext.rc` (`X.Y.Z.0`, the version Windows
-shows for `shell_ext_win.dll`; the pre-release suffix is dropped there). It
+VERSIONINFO in `shell-ext-win/res/shellext.rc` (`X.Y.Z.0` as the file
+version Windows shows for `shell_ext_win.dll`, the pre-release suffix dropped
+there; the `ProductVersion` string is `X.Y.Z`, like the executables', because
+SignPath requires the same product version on every file it signs). It
 refuses a version that is not SemVer, and the `guard` job refuses a tag whose
 extension version differs. NSIS accepts any pre-release suffix (no MSI is built), so `-beta.1`
 works. A `.deb` does too, but dpkg reads `0.2.0-beta.1` as upstream `0.2.0`
@@ -161,7 +216,10 @@ default (`permissions: {}`); each job asks for what it needs:
 | Job | Runner | Token | Secrets | What it runs |
 |---|---|---|---|---|
 | `guard` | ubuntu | `contents: read` | tests that the key is set | shell checks |
-| `build` ×6 | macOS / Windows / Ubuntu 22.04 | `contents: read` | **none** | the whole build: every crate's build script and proc macro, the npm packages, the bundler |
+| `build` ×6 | macOS / Windows / Ubuntu 22.04 | `contents: read` | **none** | the whole build: every crate's build script and proc macro, the npm packages, the bundler (on Windows, the binaries only: `tauri build --no-bundle`) |
+| `sign-windows-binaries` | windows | `contents: read`, `actions: read` | `SIGNPATH_API_TOKEN`, in the SignPath step only | Authenticode pass 1 through SignPath, then `Get-AuthenticodeSignature` checks; builds nothing |
+| `bundle-windows` ×2 | windows | `contents: read` | **none** | `tauri bundle --bundles nsis --no-binary-patching` from the signed binaries, and the installer checks |
+| `sign-windows-installers` | windows | `contents: read`, `actions: read` | `SIGNPATH_API_TOKEN`, in the SignPath step only | Authenticode pass 2 (the two setup files), then the checks; builds nothing |
 | `sign` | ubuntu | `contents: read` | the signing key, in **one step** | `tauri signer sign` on the finished files, nothing else |
 | `publish` | ubuntu | `contents: write` | `GITHUB_TOKEN` | `gh`, `python3 -I scripts/release/release_tools.py`, `minisign`; no third-party build code |
 
@@ -179,14 +237,14 @@ default (`permissions: {}`); each job asks for what it needs:
    | Linux (x64) | `ubuntu-22.04` | `x86_64-unknown-linux-gnu` | `appimage`, `deb` | `linux_x64` |
    | Linux (ARM64) | `ubuntu-22.04-arm` | `aarch64-unknown-linux-gnu` | `appimage`, `deb` | `linux_arm64` |
 
-   The Windows jobs first fetch SumatraPDF for their architecture
-   (`scripts/fetch-sumatrapdf.ps1`, pinned 3.6.1 with its licence and
-   `SOURCE-OFFER.txt`) and build the Explorer DLL for **both** architectures
-   (`scripts/build-shell-ext.ps1 -Arch all`) into
-   `src-tauri/resources/shellext/<arch>/`, because Explorer on Windows on ARM
-   is ARM64 and cannot load the x64 DLL even when the x64 installer ran
-   there. The NSIS hooks refuse a CI build that lacks either DLL. CI's
-   `installers` lane builds the same two installers the same way.
+   The Windows jobs build the Explorer DLL for **both** architectures
+   (`scripts/build-shell-ext.ps1 -Arch all`), because Explorer on Windows on
+   ARM is ARM64 and cannot load the x64 DLL even when the x64 installer ran
+   there, check its exports and version, and compile the three executables
+   with `tauri build --no-bundle`; they make **no installer**. Each uploads
+   `windows-binaries-<label>` (`pluryprint.exe`, `pluryprint-cli.exe`,
+   `pluryprint-bridge.exe`); the x64 job also uploads both DLLs, so each DLL
+   is signed once. The installer is made in step 4, from the signed files.
 
    The Linux jobs build natively on Ubuntu 22.04 (x64 and ARM64 runners; the
    repository is public, so the ARM64 one is free), which sets the floor every
@@ -198,8 +256,8 @@ default (`permissions: {}`); each job asks for what it needs:
 
    With `createUpdaterArtifacts` on, `tauri build` signs the update artifacts
    and will not bundle without a key (`--no-sign` would also drop the macOS
-   ad hoc signature). So each build generates a **throwaway key** with a
-   random password, builds with it and deletes it. Those signatures never
+   ad hoc signature). So each job that bundles generates a **throwaway key**
+   with a random password, builds with it and deletes it. Those signatures never
    leave the job: `release_tools.py stage-bundle` copies the `.dmg`, the
    `.app.tar.gz`, the NSIS installer, or the `.AppImage` and the `.deb` to
    `release-staging/` under its release name
@@ -208,9 +266,7 @@ default (`permissions: {}`); each job asks for what it needs:
    stages `Pluryprint_<version>_<label>_appimage-sources.txt`
    (`scripts/release/appimage-sources.sh`, section 8).
 
-   Then the checks: the Windows installer against NFR-006's 20 MB (an error),
-   and that the bundle carries SumatraPDF, its licence, the offer and both
-   DLLs; on macOS, that every binary is the architecture its name says, that
+   Then the checks: on macOS, that every binary is the architecture its name says, that
    no `SumatraPDF.exe` slipped in, and that the Intel build starts under
    Rosetta; on Linux, with both packages unpacked (`dpkg-deb -x`,
    `--appimage-extract`), that both binaries are the architecture the label
@@ -221,7 +277,39 @@ default (`permissions: {}`); each job asks for what it needs:
    `pluryprint --version` runs from both (no display needed: `--version` is
    answered before GTK starts). The package sizes go to the job summary; no
    budget applies to Linux (the AppImage carries WebKitGTK, about 85 MiB).
-3. **sign**, only when all six builds passed: downloads the six
+3. **sign-windows-binaries** (Authenticode pass 1, ADR-0018): merges the two
+   `windows-binaries-*` artifacts into one, `windows-binaries-to-sign`, and
+   submits it to SignPath with the artifact configuration
+   `windows-binaries` and the tag's version as the `version` parameter. The
+   job then **waits for an approver** to approve the request in SignPath (up
+   to the action's timeout). It checks each of the eight files it gets back
+   (`Get-AuthenticodeSignature`: Valid, signer SignPath Foundation,
+   timestamped) and uploads them as `windows-binaries-signed`.
+4. **bundle-windows**, x64 and ARM64: fetches SumatraPDF for its architecture
+   (`scripts/fetch-sumatrapdf.ps1`, pinned 3.6.1 with its licence and
+   `SOURCE-OFFER.txt`, shipped with its author's signature), puts the signed
+   executables in `src-tauri/target/<triple>/release/` and the signed DLLs in
+   `src-tauri/resources/shellext/<arch>/`, and runs
+   `tauri bundle --bundles nsis --no-binary-patching`, which packs them
+   without touching their signatures (no `signCommand` is configured). The
+   NSIS hooks refuse a CI build that lacks either DLL. Then the checks: the
+   installer against NFR-006's 20 MB (an error), that it carries SumatraPDF,
+   its licence, the offer, both DLLs, the CLI and the bridge, and, when
+   signing is enabled, that the binaries inside the unpacked installer
+   (7-Zip) are still validly signed by the SignPath Foundation and
+   `SumatraPDF.exe` by its author. It stages the installer and uploads it as
+   `windows-installer-<label>`.
+5. **sign-windows-installers** (Authenticode pass 2): submits both setup
+   files with the artifact configuration `windows-installers`, waits for the
+   **second approval**, checks both signatures and uploads each installer as
+   `unsigned-windows_x64` / `unsigned-windows_arm64`, the names `sign` and
+   `publish` read ("unsigned" there means no updater signature yet).
+
+   Steps 3 and 5 sign only on a tag push with the repository variable
+   `SIGNPATH_ORGANIZATION_ID` set. Otherwise (`workflow_dispatch`, or before
+   section 2.1 is done) they re-upload what they received, unchanged, and the
+   run shows a warning that the Windows binaries are not Authenticode-signed.
+6. **sign**, only when all builds and the Windows signing passed: downloads the six
    `unsigned-*` artifacts and runs `tauri signer sign --app-version <version>`
    (the CLI version the lockfile pins) on the eight update artifacts (two
    `.app.tar.gz`, two `.exe`, two `.AppImage`, two `.deb`), with the
@@ -229,7 +317,7 @@ default (`permissions: {}`); each job asks for what it needs:
    goes into each signature's trusted comment; the app's updater
    (`requireSignedVersion`) refuses a signature without it. It fails unless it signed exactly
    eight, and uploads the `.sig` files as `update-signatures`.
-4. **publish**, only when signing passed:
+7. **publish**, only when signing passed:
    - creates the draft (`gh release create --draft --verify-tag`, a
      prerelease when the tag has a suffix) with the notes from
      `.github/release-notes.md`, the version filled in. A re-run reuses the
@@ -252,16 +340,22 @@ default (`permissions: {}`); each job asks for what it needs:
      commit the fetch script pins);
    - writes `SHA256SUMS` over every file and uploads it with `latest.json`.
 
-`workflow_dispatch` (Actions → release → Run workflow) runs only the six
-builds and leaves their `unsigned-*` artifacts (kept 7 days). It needs no
-secret: the builds never have one.
+`workflow_dispatch` (Actions → release → Run workflow) runs only the builds,
+with the Windows signing jobs in passthrough, and leaves their `unsigned-*`
+artifacts (kept 7 days). It needs no secret: the builds never have one, and
+the SignPath token is read only on a tag push.
 
 The `latest.json` keys, the label of the build that serves each and the
 extension of its update artifact are one table, `PLATFORMS` in
 `scripts/release/release_tools.py`. A Linux label serves two keys (section 6).
 `src-tauri/tests/release_pipeline.rs` checks that the matrix uses them, that
 no two builds can produce the same file name, and the permission, pinning and
-secret rules above.
+secret rules above: among them, that `SIGNPATH_API_TOKEN` reaches only the
+SignPath step of the two signing jobs, that no signing or bundling job builds
+Rust, that no `tauri*.conf.json` configures a `signCommand` or
+`certificateThumbprint`, and that the artifact configurations in
+`.signpath/artifact-configurations/` pin product name and version and never
+name SumatraPDF.
 
 Checked on a Mac on 2026-10-10, with stand-in keys: the throwaway-key build of
 the Apple silicon app, `stage-bundle`, `tauri signer sign`, `make-manifest`,
@@ -321,10 +415,27 @@ run.
    (cd /tmp/rel && shasum -a 256 -c SHA256SUMS)
    ```
 
-4. **Install it yourself** on at least one platform, following the notices in
+4. **Windows signatures** (once signing is enabled, ADR-0018). The run must
+   show no "not Authenticode-signed" warning, and both installers must be
+   signed by the SignPath Foundation, timestamped:
+
+   ```powershell
+   gh release download vX.Y.Z --repo MAECLY/pluryprint --pattern '*windows*.exe' --dir rel
+   Get-AuthenticodeSignature .\rel\*.exe | Format-List Path, Status, SignerCertificate, TimeStamperCertificate
+   ```
+
+   `Status` must be `Valid` and the signer's subject must name SignPath
+   Foundation. After installing, the same check on
+   `%LOCALAPPDATA%\Pluryprint\pluryprint.exe`, `pluryprint-cli.exe`,
+   `pluryprint-bridge.exe` and `shell_ext_win.dll` must pass too;
+   `resources\sumatrapdf\SumatraPDF.exe` is signed by its author, and
+   `uninstall.exe` is unsigned (both expected). While signing is not enabled,
+   the installers are unsigned and the run says so.
+
+5. **Install it yourself** on at least one platform, following the notices in
    section 7, and print a page to a paused or held queue.
 
-5. **Edit the notes** if you want to say what changed (the body starts with
+6. **Edit the notes** if you want to say what changed (the body starts with
    the install notices). If you edit them after `publish` ran, the update
    dialog still shows the old text: re-run the `publish` job, which reuses
    the draft.
@@ -376,6 +487,15 @@ support answers).
 > Windows shows the blue "Windows protected your PC" screen. Choose **More
 > info**, then **Run anyway**. It installs for your user only and asks for no
 > administrator rights.
+
+That notice stays as long as releases may be unsigned: it is true of every
+release before ADR-0018's signing is enabled. Once a signed release has been
+verified (section 6, step 4), `.github/release-notes.md` is rewritten to say
+the installer is signed by the SignPath Foundation, which is the publisher
+Windows shows, and that SmartScreen may still warn while a new release builds
+reputation; `src-tauri/tests/release_pipeline.rs`
+(`d2_release_notes_explain_gatekeeper_and_smartscreen_in_en_and_es`) changes
+with it.
 
 > **Installing on Linux.**
 > Use the `.deb` on Debian, Ubuntu and their derivatives:
@@ -485,6 +605,29 @@ message names the key.
 verify against the key in `tauri.conf.json`: the secret is not the partner of
 that public key (section 1), or a throwaway signature reached the draft. Do
 not publish; fix the secret and re-run from `sign`.
+
+**`sign-windows-binaries` or `sign-windows-installers` times out.** Nobody
+approved the signing request in SignPath before the action's timeout. Approve
+the next request promptly and re-run the failed job: it uploads the files
+again and submits a new request. A request that an approver **denied** fails
+the job the same way.
+
+**SignPath refuses the request (artifact configuration mismatch).** A file is
+missing from the artifact, or its version resource does not say
+`ProductName` `Pluryprint` and `ProductVersion` equal to the tag's version.
+For `shell_ext_win.dll`, check `shell-ext-win/res/shellext.rc`
+(`scripts/bump-version.sh` writes it). If the XML in
+`.signpath/artifact-configurations/` changed, paste it into SignPath again.
+
+**A signature check fails after signing ("not Valid", "not SignPath
+Foundation" or no timestamp).** Do not publish. If it fails in
+`bundle-windows` on the files inside the installer, something rewrote a
+signed binary: `--no-binary-patching` is missing or a `signCommand` was
+configured.
+
+**The run warns "Windows binaries are not Authenticode-signed" on a tag
+build.** `SIGNPATH_ORGANIZATION_ID` is not set (section 2.1). The release is
+valid but unsigned, as before ADR-0018.
 
 **A Windows job fails at "Installer size budget".** The installer passed
 20 MB. Look at what grew (`cargo bloat`, the SumatraPDF version) before raising

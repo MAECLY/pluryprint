@@ -11,7 +11,7 @@ We start by being explicit about what we are defending against and what is out o
 | Threat                                                         | What we do about it                                                  |
 | -------------------------------------------------------------- | -------------------------------------------------------------------- |
 | Malicious update binary served by a compromised host           | An update is downloaded only on the user's request and installed only when its minisign signature matches the public key compiled into the app; `release.yml` verifies every signature before a draft is published (§2.3). |
-| Modified installer downloaded from a tampered mirror           | Download from the GitHub release only; every release lists `SHA256SUMS`. No Authenticode or Developer ID signature today (ADR-0011), so the OS cannot check it |
+| Modified installer downloaded from a tampered mirror           | Download from the GitHub release only; every release lists `SHA256SUMS`. No Developer ID signature (ADR-0011); the Windows installer is Authenticode-signed once ADR-0018's signing is enabled, and until then the OS cannot check it |
 | Hostile update manifest from `github.com` (or a MITM on it)       | The check parses it into two strings (version, notes) and never executes it; an install refuses any artifact whose minisign signature does not match the compiled-in key. A `200` that does not parse is an error, not "up to date". The link the user is offered is re-checked against the HTTPS allow-list before `open_external` will open it. |
 | Malicious context-menu invocation tricking the user into running arbitrary code | Shell DLL only handles paths; main exe validates each path before processing |
 | Webview compromise (XSS in a render path) escalating to arbitrary IPC calls | Closed command set (`collect_commands!`, no dynamic surface) + CSP + no remote content loaded |
@@ -37,22 +37,21 @@ We start by being explicit about what we are defending against and what is out o
 
 ## 2. Code signing
 
-> **Status: §2.1 and §2.2 are not in use.** [ADR-0011](../adr/0011-release-channel.md) releases without OS certificates: the Windows installers are unsigned (SmartScreen warns; the release notes explain **More info → Run anyway**), the macOS bundles are signed ad hoc and not notarized (the notes give the `xattr` step), the Linux AppImage and `.deb` carry no GPG or distribution signature ([ADR-0015](../adr/0015-linux-support.md)), and every release attaches `SHA256SUMS`. What *is* signed is every update artifact (§2.3). §2.1/§2.2 are the plan for when certificates are bought; [code-signing.md](../07-build-and-release/code-signing.md) has the same status note.
+> **Status.** §2.1 describes what `release.yml` does for Windows ([ADR-0018](../adr/0018-windows-code-signing-signpath-foundation.md)); it signs once the SignPath Foundation accepts the project and the repository settings exist, and until then releases go out unsigned, as under [ADR-0011](../adr/0011-release-channel.md) (SmartScreen warns; the release notes explain **More info → Run anyway**). §2.2 is not in use: the macOS bundles are signed ad hoc and not notarized (the notes give the `xattr` step). The Linux AppImage and `.deb` carry no GPG or distribution signature ([ADR-0015](../adr/0015-linux-support.md)). Every release attaches `SHA256SUMS`, and every update artifact is signed (§2.3). [code-signing.md](../07-build-and-release/code-signing.md) has the details.
 
-### 2.1 Windows: EV cert + Authenticode (planned)
+### 2.1 Windows: Authenticode through the SignPath Foundation
 
-From day 1 (`v0.1.0` GA), all release artifacts are signed with an **Extended Validation** code-signing certificate. We use Sectigo or DigiCert depending on price; both produce certs that count toward Microsoft SmartScreen reputation immediately, removing the "Unknown publisher" warning.
+Signed with the SignPath Foundation's certificate (the publisher Windows shows is "SignPath Foundation"), timestamped:
 
-Signed artifacts:
+- `pluryprint.exe`, `pluryprint-cli.exe` and `pluryprint-bridge.exe` (x64 and ARM64).
+- The shell-extension DLL `shell_ext_win.dll` (the `cdylib` of `shell-ext-win/`), x64 and ARM64; Explorer loads it in-process.
+- The NSIS installers (`installMode: currentUser`), which are also what the updater runs.
 
-- The main executable: `Pluryprint.exe`.
-- The shell-extension DLL: `shell_ext_win.dll` (the `cdylib` produced by the `pluryprint-shellext` crate).
-- The Windows installer produced by `tauri build` (NSIS, `installMode: currentUser`).
-- The Sparse MSIX package: `Pluryprint.msix` (signed via `signtool`).
+Not signed by us: `SumatraPDF.exe`, which ships unmodified with its author's own signature (the Foundation forbids signing third-party binaries), and the NSIS uninstaller and plug-in DLLs, which Tauri signs only through a `signCommand`. There is no sparse MSIX package (ADR-0013).
 
-Signing happens in the GitHub Actions release workflow on a Windows runner with the EV key residing in an Azure Key Vault HSM accessed through `signtool` and the Azure Code Signing extension. The key never lives on disk in CI.
+Key custody: the private key stays in SignPath's HSM; the project holds no certificate and no key file. A signing request needs the `SIGNPATH_API_TOKEN` secret, an origin that GitHub attests (this repository's `release.yml`, from a `v*` tag, on GitHub-hosted runners), and a manual approval by an approver in SignPath, for each of the two requests of a release. The token reaches only the SignPath step of the two signing jobs, which build nothing; the jobs that run third-party build code (`build`, `bundle-windows`) get no secret. Each signing job checks every returned file with `Get-AuthenticodeSignature` (Valid, SignPath Foundation, timestamped), `bundle-windows` checks that the signatures inside the installer survived packing, and the minisign signature and `SHA256SUMS` are computed over the signed installer.
 
-Cost is ~$300/year for an EV cert. For nightly builds we sign with a self-signed cert (the user gets a SmartScreen warning; nightly users accept this).
+Residual risks: anyone who can push a `v*` tag and get an approver to approve can have code signed with the Foundation's certificate, so the tag ruleset of [releasing.md](../07-build-and-release/releasing.md) §2 (tag creation by maintainers only) matters, and an approver checks the run and the tag before approving. Misuse reported to the Foundation can lead it to revoke the certificate, which can invalidate signatures made with it.
 
 ### 2.2 macOS: Developer ID + notarization (planned)
 
@@ -73,7 +72,7 @@ See [`auto-updater.md`](./auto-updater.md) for the full flow. The security-relev
 - The update *check* is a read-only `GET` of the same `latest.json` the installer uses, from `github.com` release assets. The only thing it can influence is a version string and a markdown blob shown to the user; the link shown is built from the version (`…/releases/tag/vX.Y.Z`).
 - `release.yml` signs every updater artifact on a tag build, then verifies each signature against the public key compiled into the app, and checks that a tampered copy fails, before it finishes the draft. The private key is read only from the `TAURI_SIGNING_PRIVATE_KEY` GitHub secret.
 - The URL is not opened automatically. Opening it goes through `open_external`, which enforces HTTPS and an exact-host allow-list (`github.com`, `maecly.com`, `*.maecly.com`; no userinfo, no port, no lookalike suffixes).
-- A first install (not an update) has no OS-verified signature today (§2 status). Its integrity rests on GitHub's TLS and the `SHA256SUMS` attached to the release, which the user can check by hand.
+- A first install (not an update) has an OS-verified signature only on Windows, and only once ADR-0018's signing is enabled (§2 status). Otherwise its integrity rests on GitHub's TLS and the `SHA256SUMS` attached to the release, which the user can check by hand.
 
 Artifacts are minisign-signed; the manifest is not (see the residual risk above). Key rotation: generate a new pair, ship a release signed with the **old** key that carries the **new** public key, then sign everything after it with the new key.
 
@@ -358,7 +357,7 @@ Before tagging a release, the maintainer verifies:
 - [ ] `cargo audit` clean.
 - [ ] `cargo deny check` clean.
 - [ ] `pnpm audit --audit-level high` clean.
-- [ ] Every updater artifact signed and verified by `release.yml` (minisign); `SHA256SUMS` attached. (Authenticode / Apple Developer ID: not used, ADR-0011.)
+- [ ] Every updater artifact signed and verified by `release.yml` (minisign); `SHA256SUMS` attached. Windows: once ADR-0018's signing is enabled, the installers and the binaries in them are Authenticode-signed by the SignPath Foundation, timestamped (`Get-AuthenticodeSignature`), with `SumatraPDF.exe` still signed by its author. Apple Developer ID: not used, ADR-0011.
 - [ ] The bundled SumatraPDF matches the pinned version **and checksum** in `scripts/fetch-sumatrapdf.*`, for the installer's architecture (x64 or ARM64), and its licence files (`LICENSE.txt`, `COPYING.BSD.txt`, `AUTHORS.txt`, fetched from the pinned upstream commit), `SOURCE.txt` and the written offer `SOURCE-OFFER.txt` sit next to the executable, with the GPL-3.0 text also in `LICENSES/GPL-3.0.txt` (GPL-3.0 §6 obligation — see [`../09-legal/third-party-licenses.md`](../09-legal/third-party-licenses.md)).
 - [ ] CSP unchanged (or change reviewed).
 - [ ] Capability allowlist unchanged (or change reviewed).

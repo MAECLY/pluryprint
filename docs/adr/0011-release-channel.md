@@ -10,6 +10,8 @@ Update (2026-10-10): the repository was renamed from `MAECLY/maecly-print` to `M
 
 Update (2026-11-09): D20 ("Linux is out of scope") is superseded by [ADR-0015](./0015-linux-support.md). Linux x86_64 and ARM64 ship as AppImage and `.deb` on this same channel.
 
+Update (2026-12-07): partially superseded by [ADR-0018](./0018-windows-code-signing-signpath-foundation.md) for Windows: the Windows binaries and installers are to be Authenticode-signed through the SignPath Foundation (pending its approval). macOS (ad hoc) and Linux (unsigned) are unchanged.
+
 ## Date
 
 2026-10-10

@@ -2,7 +2,7 @@
 
 > **TL;DR.** Pre-release: bump version, update CHANGELOG, run all tests, complete QA matrix. Release: tag, let CI build + sign + notarize, manually approve publish, verify the live download. Post-release: announce, watch for issues, prepare for next cycle.
 
-> **Status (2026-10-10).** The release process that exists is the runbook [releasing.md](../07-build-and-release/releasing.md): a tag builds a **draft** with `release.yml`, and §6 there is the checklist for verifying it before publishing. Releases carry no Authenticode, Developer ID or notarization ([ADR-0011](../adr/0011-release-channel.md)), and there is no `installers/windows/build.ps1`, so the items below that name `signtool`, `codesign --deep`, `spctl`, `stapler` or that script do not apply; the QA matrix and the post-release steps still do.
+> **Status (2026-10-10).** The release process that exists is the runbook [releasing.md](../07-build-and-release/releasing.md): a tag builds a **draft** with `release.yml`, and §6 there is the checklist for verifying it before publishing. macOS releases carry no Developer ID or notarization ([ADR-0011](../adr/0011-release-channel.md)), and there is no `installers/windows/build.ps1`, so the items below that name `codesign --deep`, `spctl`, `stapler` or that script do not apply. Windows Authenticode through SignPath Foundation ([ADR-0018](../adr/0018-windows-code-signing-signpath-foundation.md)) applies once signing is enabled: from then on the Windows Authenticode items, including `signtool verify`, do apply. The QA matrix and the post-release steps still do.
 
 This is the operational runbook a maintainer follows to ship a release. Print it, work through it top-to-bottom, do not skip steps. Each item has a checkbox; do not consider the release complete until every box is checked.
 
@@ -112,7 +112,9 @@ For a stable release, run the manual QA suite on **every** combination below. Fo
 
 - [ ] `release.yml`'s signature check passed: every updater artifact verifies against the public key compiled into the app, and the tampered copy fails (job log, `sigcheck/`).
 - [ ] `SHA256SUMS` lists every asset and matches a downloaded copy.
-- [ ] *(Only once certificates exist, ADR-0011.)* Each Windows binary in the release artifact set passes `signtool verify /pa /v <file>`.
+- [ ] Windows Authenticode ([ADR-0018](../adr/0018-windows-code-signing-signpath-foundation.md)), once signing is enabled: the release run shows no "Windows binaries are not Authenticode-signed" warning; both signing requests were approved in SignPath and the `sign-windows-binaries`, `bundle-windows` and `sign-windows-installers` signature checks passed (job logs).
+- [ ] Windows Authenticode, by hand: `Get-AuthenticodeSignature` on both downloaded `Pluryprint_X.Y.Z_windows_*.exe` reports `Valid`, a signer subject naming SignPath Foundation, and a `TimeStamperCertificate` (or `signtool verify /pa /v <file>` passes). After installing, the same holds for `pluryprint.exe`, `pluryprint-cli.exe`, `pluryprint-bridge.exe` and `shell_ext_win.dll` in `%LOCALAPPDATA%\Pluryprint\`; `resources\sumatrapdf\SumatraPDF.exe` is `Valid` with its author's signature (not ours); `uninstall.exe` is unsigned (expected).
+- [ ] Windows, while signing is not enabled: the run's warning says so, and the release notes still carry the SmartScreen notice.
 - [ ] Each macOS artifact passes `codesign --verify --deep --strict --verbose=2 <artifact>`.
 - [ ] Each macOS `.pkg` and `.dmg` passes `spctl --assess --verbose <artifact>`.
 - [ ] Each macOS artifact passes `stapler validate <artifact>`.

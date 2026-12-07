@@ -33,7 +33,7 @@ These decisions are not up for re-debate during the MVP cycle. They are recorded
 | HTML, Markdown and text | **The system web view (WebView2 / WebKit / WebKitGTK) in a worker process** | [ADR-0012](./adr/0012-system-web-view-renderer.md) |
 | XML | **In-process, no DTD; an SRI electronic receipt prints as a RIDE-like page, any other XML as a tree, then the system web view** | [ADR-0017](./adr/0017-print-sri-xml-as-ride.md) |
 | Auto-update | **Tauri Updater plugin (built-in)**, one manifest per channel on GitHub Releases | [ADR-0004](./adr/0004-auto-updater-tauri-builtin.md), [ADR-0011](./adr/0011-release-channel.md) |
-| Release signing | **No OS certificates; updates signed with minisign** | [ADR-0011](./adr/0011-release-channel.md) |
+| Release signing | **Updates signed with minisign. Windows binaries and installers Authenticode-signed through the SignPath Foundation (pending its approval); macOS ad hoc, Linux unsigned** | [ADR-0011](./adr/0011-release-channel.md), [ADR-0018](./adr/0018-windows-code-signing-signpath-foundation.md) |
 | Windows shell extension | **IExplorerCommand COM DLL (Rust), registered per user; sparse package when a certificate exists** | [ADR-0013](./adr/0013-explorer-command-per-user-verb.md) (supersedes [ADR-0005](./adr/0005-shell-extension-sparse-msix.md)) |
 | Windows installer | **Tauri's per-user NSIS bundle** | [ADR-0008](./adr/0008-installer-nsis-per-user.md) (supersedes [ADR-0006](./adr/0006-installer-inno-setup.md)) |
 | Platform priority | **Windows first, macOS second, Linux from 0.0.5 (preview)** | [ADR-0007](./adr/0007-windows-first-mac-second.md), [ADR-0015](./adr/0015-linux-support.md) |
@@ -105,7 +105,7 @@ These decisions are not up for re-debate during the MVP cycle. They are recorded
 - [Installer (macOS)](./07-build-and-release/installer-macos.md) — ad-hoc-signed `.dmg` per architecture (and the Developer ID plan)
 - [Installer (Linux)](./07-build-and-release/installer-linux.md) — AppImage and `.deb` per architecture, the file-manager entries and the bundled libraries
 - [Auto-Update Flow](./07-build-and-release/auto-update-flow.md) — end-to-end
-- [Code Signing](./07-build-and-release/code-signing.md) — what is signed today (updates, minisign) and the certificate plan
+- [Code Signing](./07-build-and-release/code-signing.md) — what is signed (updates with minisign; Windows binaries through the SignPath Foundation) and what is not
 - [CI / CD](./07-build-and-release/ci-cd.md) — GitHub Actions matrix
 
 ### 08 — Development

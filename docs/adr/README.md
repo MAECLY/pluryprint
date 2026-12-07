@@ -16,13 +16,14 @@
 | 0008 | [Installer: per-user NSIS with signed updater artifacts](./0008-installer-nsis-per-user.md) | Accepted | 2026-10-09 |
 | 0009 | [Rename the product from MaeclyPrint to Pluryprint](./0009-rename-to-pluryprint.md) | Accepted | 2026-10-09 |
 | 0010 | [Relicense to AGPL-3.0](./0010-relicense-to-agpl-3.0.md)                        | Accepted | 2026-10-09 |
-| 0011 | [Release channel on GitHub Releases, beta manifest, no OS code signing](./0011-release-channel.md) | Accepted; D20 (Linux out of scope) superseded by ADR-0015 | 2026-10-10 |
+| 0011 | [Release channel on GitHub Releases, beta manifest, no OS code signing](./0011-release-channel.md) | Accepted; D20 (Linux out of scope) superseded by ADR-0015; no Windows code signing superseded by ADR-0018 | 2026-10-10 |
 | 0012 | [The system web view renders HTML, Markdown and text, in a worker process](./0012-system-web-view-renderer.md) | Accepted | 2026-10-10 |
 | 0013 | [The Explorer command ships as a per-user registry verb](./0013-explorer-command-per-user-verb.md) | Accepted | 2026-10-10 |
 | 0014 | [The SVG worker process is the resource boundary](./0014-svg-worker-resource-boundary.md) | Accepted | 2026-10-10 |
 | 0015 | [Linux x86_64 and ARM64 builds, shipped as AppImage and .deb](./0015-linux-support.md) | Accepted | 2026-11-09 |
 | 0016 | [Pluryfact reaches Pluryprint through a Chrome Native Messaging host](./0016-pluryfact-browser-bridge.md) | Accepted | 2026-11-14 |
 | 0017 | [Print SRI XML as a RIDE-like representation](./0017-print-sri-xml-as-ride.md) | Accepted | 2026-11-14 |
+| 0018 | [Windows releases are Authenticode-signed through the SignPath Foundation](./0018-windows-code-signing-signpath-foundation.md) | Accepted; signing pending the Foundation's approval | 2026-12-07 |
 
 ## Format
 
