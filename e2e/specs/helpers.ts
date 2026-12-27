@@ -52,12 +52,41 @@ export function byText(text: string) {
 }
 
 /**
- * The page's visible text, lower-cased. `getText()` returns the *rendered*
- * text, so a heading styled `text-transform: uppercase` reads "KEYBOARD
+ * An element's text as the page renders it (`innerText`).
+ *
+ * Use it instead of `getText()`: on Linux, WebKitWebDriver's answer leaves
+ * out text the window does show, such as a title that may be cut with an
+ * ellipsis (`overflow: hidden`) or a disabled button's label, so a spec
+ * waited forever for a subtitle that was there.
+ */
+export async function textOf(
+  element: ReturnType<typeof $> | Awaited<ReturnType<typeof $>>,
+): Promise<string> {
+  return browser.execute(
+    (el: HTMLElement) => el.innerText,
+    (await element) as unknown as HTMLElement,
+  );
+}
+
+/** The whole page's text, as rendered. */
+export async function pageText(): Promise<string> {
+  return browser.execute(() => document.body.innerText);
+}
+
+/** Wait until the page's text matches `pattern`. */
+export async function expectPageText(pattern: RegExp): Promise<void> {
+  await browser.waitUntil(async () => pattern.test(await pageText()), {
+    timeoutMsg: `the page never showed ${pattern}`,
+  });
+}
+
+/**
+ * The page's visible text, lower-cased. The *rendered* text is what comes
+ * back, so a heading styled `text-transform: uppercase` reads "KEYBOARD
  * SHORTCUTS"; compare against lower-cased expectations with this.
  */
 export async function visibleText(): Promise<string> {
-  return (await (await $('body')).getText()).toLowerCase();
+  return (await pageText()).toLowerCase();
 }
 
 /**

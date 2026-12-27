@@ -6,6 +6,8 @@ import {
   byText,
   dismissOnboarding,
   navigateTo,
+  pageText,
+  textOf,
   visibleText,
 } from './helpers.js';
 
@@ -47,14 +49,14 @@ describe('Home', () => {
     // The drop zone renders the catalog's format list — which a unit test
     // holds equal to the engine's SUPPORTED_EXTS — and nothing else.
     const zone = await (await byText(HOME.dropzone.title)).parentElement();
-    const text = await zone.getText();
+    const text = await textOf(zone);
     expect(text).toContain(HOME.dropzone.formatList);
     // GIF is refused on purpose (decision D9): never promised.
     expect(text.toLowerCase()).not.toContain('gif');
   });
 
   it('does not claim the shell right-click integration already exists', async () => {
-    const body = await (await $('body')).getText();
+    const body = await pageText();
     expect(body).not.toContain('adds itself to the right-click menu');
     // The CLI, which this build really ships, is what the tip points at. The
     // command names the console program by its full (maybe quoted) path when
@@ -66,7 +68,7 @@ describe('Home', () => {
     const modifier = process.platform === 'darwin' ? 'Meta' : 'Control';
     await browser.keys([modifier, 'n']);
     await browser.waitUntil(
-      async () => (await (await $('body')).getText()).includes('Add files'),
+      async () => (await pageText()).includes('Add files'),
       {
         timeout: 10_000,
         timeoutMsg: 'expected Ctrl/Cmd+N to open the job screen',
@@ -81,7 +83,7 @@ describe('Home', () => {
     await browser.keys([modifier, 'j']);
     await browser.waitUntil(
       async () => {
-        const body = await (await $('body')).getText();
+        const body = await pageText();
         return (
           /active\s+·\s+\d+\s+pending\s+·\s+\d+\s+done/.test(body) ||
           body.includes('No jobs in the queue')
@@ -117,7 +119,7 @@ describe('Home', () => {
   });
 
   it('shows live recent activity instead of a disguised failure', async () => {
-    const body = await (await $('body')).getText();
+    const body = await pageText();
     // Whatever the runner's history is, the card must not be stuck loading nor
     // reporting a read failure against a real backend.
     expect(body).not.toContain('Loading recent activity…');

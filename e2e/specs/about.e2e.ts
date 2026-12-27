@@ -1,6 +1,11 @@
 import { $, expect } from '@wdio/globals';
 
-import { dismissOnboarding, navigateTo } from './helpers.js';
+import {
+  dismissOnboarding,
+  expectPageText,
+  navigateTo,
+  pageText,
+} from './helpers.js';
 
 /**
  * About flow (FR-110): the identity block, the components card, the live
@@ -20,7 +25,7 @@ describe('About', () => {
   });
 
   it('shows a semver version string', async () => {
-    await expect($('body')).toHaveText(/\d+\.\d+\.\d+/);
+    await expectPageText(/\d+\.\d+\.\d+/);
   });
 
   it('exposes the license and release-notes links', async () => {
@@ -36,16 +41,17 @@ describe('About', () => {
   it('FR-113: shows the live log directory and offers to open it', async () => {
     // The paths card only renders once `app_info` resolved, so its presence is
     // also proof the IPC round-trip worked inside the packaged app.
-    await expect($('body')).toHaveText(/logs:/);
+    await expectPageText(/logs:/);
     await expect($('button*=Open logs folder')).toBeExisting();
   });
 
   it('reports the running React and Tauri versions and the host platform', async () => {
-    await expect($('body')).toHaveText(/React/);
-    await expect($('body')).toHaveText(/Tauri/);
-    // `Platform: windows · x86_64` — from `app_info`, not a frontend guess.
-    await expect($('body')).toHaveText(/Platform:/);
-    await expect($('body')).toHaveText(/windows/);
+    await expectPageText(/React/);
+    await expectPageText(/Tauri/);
+    // `Platform: windows · x86_64` or `Platform: linux · aarch64`, from
+    // `app_info`, not a frontend guess.
+    await expectPageText(/Platform:/);
+    await expectPageText(process.platform === 'win32' ? /windows/ : /linux/);
   });
 
   it('enables the update check inside the real host', async () => {
@@ -57,7 +63,7 @@ describe('About', () => {
   });
 
   it('does not show the IPC-unavailable fallback in the packaged app', async () => {
-    await expect($('body')).not.toHaveText(/IPC unavailable/);
-    await expect($('body')).not.toHaveText(/standalone web preview/);
+    expect(await pageText()).not.toMatch(/IPC unavailable/);
+    expect(await pageText()).not.toMatch(/standalone web preview/);
   });
 });

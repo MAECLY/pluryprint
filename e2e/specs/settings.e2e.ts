@@ -3,6 +3,7 @@ import { browser, $, expect } from '@wdio/globals';
 import {
   dismissOnboarding,
   navigateTo,
+  pageText,
   restoreDefaultSettings,
   selectLanguage,
 } from './helpers.js';
@@ -110,7 +111,7 @@ describe('Settings', () => {
 
     // The whole shell follows the setting, not just this screen.
     await browser.waitUntil(
-      async () => (await (await $('body')).getText()).includes('Ajustes'),
+      async () => (await pageText()).includes('Ajustes'),
       { timeout: 10_000, timeoutMsg: 'expected the UI to switch to Spanish' },
     );
 
@@ -119,7 +120,7 @@ describe('Settings', () => {
     await navigateTo('Settings', 'Ajustes');
 
     await browser.waitUntil(
-      async () => (await (await $('body')).getText()).includes('Ajustes'),
+      async () => (await pageText()).includes('Ajustes'),
       {
         timeout: 20_000,
         timeoutMsg: 'expected the persisted locale to survive the relaunch',

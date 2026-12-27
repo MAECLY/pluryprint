@@ -748,6 +748,18 @@ fn nfr_security_a_symlink_in_the_document_folder_cannot_escape_it() {
     );
 }
 
+/// The text pdftotext read, one printed line per line, with runs of spaces
+/// folded and the "fi"/"fl" ligatures some fonts draw (DejaVu Sans on Linux)
+/// spelled out, so a needle matches whatever font the page got.
+fn printed_lines(text: &str) -> String {
+    text.replace('\u{fb01}', "fi")
+        .replace('\u{fb02}', "fl")
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The text of `pdf` as `pdftotext` (Poppler) extracts it, or `None` when
 /// the tool is not installed (the text checks are then skipped; the page
 /// counts and sizes still run).
@@ -763,13 +775,9 @@ fn pdf_text(pdf: &Path) -> Option<String> {
         .arg("-")
         .output()
         .ok()?;
-    out.status.success().then(|| {
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-            .collect::<Vec<_>>()
-            .join("\n")
-    })
+    out.status
+        .success()
+        .then(|| printed_lines(&String::from_utf8_lossy(&out.stdout)))
 }
 
 /// The size of every page, in points.
@@ -1252,13 +1260,9 @@ fn pdf_page_text(pdf: &Path, page: usize) -> Option<String> {
         .arg("-")
         .output()
         .ok()?;
-    out.status.success().then(|| {
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-            .collect::<Vec<_>>()
-            .join("\n")
-    })
+    out.status
+        .success()
+        .then(|| printed_lines(&String::from_utf8_lossy(&out.stdout)))
 }
 
 /// Whether `text` carries the RIDE footer, which is Spanish whatever the
