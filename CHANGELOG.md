@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux: a conversion helper could be stopped as "over its memory limit" the instant it started, when Pluryprint itself was using more memory than that limit, because the helper's memory was read before it had left its parent's.
+
 ## [0.0.6] - 2026-11-14
 
 Pluryprint prints XML, including Ecuador's SRI electronic receipts as RIDE-like pages, and ships `pluryprint-bridge`, the side Pluryprint needs for the Pluryfact browser extension to send it the receipts it downloads. The Pluryfact side arrives with Pluryfact 0.2, after the Chrome Web Store reviews it.

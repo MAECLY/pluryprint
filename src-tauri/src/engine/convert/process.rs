@@ -726,6 +726,32 @@ struct Watch {
     scope: CapScope,
     #[cfg(all(unix, not(target_os = "macos")))]
     tree: Option<tree::TreeSampler>,
+    /// Whether the child is known to run its own program ([`runs_own_program`]).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    started: bool,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    since: Instant,
+}
+
+/// How long a child that cannot be told apart from its parent is left
+/// unmeasured, so an unreadable `/proc/<pid>/environ` never disables the cap.
+#[cfg(all(unix, not(target_os = "macos")))]
+const EXEC_GRACE: Duration = Duration::from_secs(1);
+
+/// Whether the child `pid` has left its parent's memory. `posix_spawn` lets
+/// the parent go on just before the kernel gives the child its new address
+/// space; until then `/proc/<pid>` describes the parent's memory, and a
+/// parent larger than the cap would get the child killed for it. The
+/// environment is read from that same address space, and only the child's own
+/// has [`MEMORY_CAP_ENV`].
+#[cfg(all(unix, not(target_os = "macos")))]
+fn runs_own_program(pid: u32) -> bool {
+    std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environ| {
+        environ.split(|b| *b == 0).any(|var| {
+            var.strip_prefix(MEMORY_CAP_ENV.as_bytes())
+                .is_some_and(|rest| rest.starts_with(b"="))
+        })
+    })
 }
 
 impl Watch {
@@ -739,6 +765,10 @@ impl Watch {
             scope,
             #[cfg(all(unix, not(target_os = "macos")))]
             tree: (scope == CapScope::Tree).then(|| tree::TreeSampler::new(leader)),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            started: false,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            since: Instant::now(),
         }
     }
 
@@ -756,6 +786,12 @@ impl Watch {
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             let _ = self.scope;
+            if !self.started {
+                self.started = runs_own_program(self.leader) || self.since.elapsed() >= EXEC_GRACE;
+                if !self.started {
+                    return None;
+                }
+            }
             match &mut self.tree {
                 Some(tree) => tree.sample(),
                 None => memory_in_use(self.leader),
@@ -1771,7 +1807,9 @@ mod reason_tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let stat = loop {
             let stat = tree::read_stat(orphan).expect("the orphan is alive");
-            if stat.ppid == leader || Instant::now() >= deadline {
+            // The shell writes the pid as soon as it forks: `setsid` may not
+            // have run yet, so both changes are waited for.
+            if (stat.ppid == leader && stat.pgrp != leader) || Instant::now() >= deadline {
                 break stat;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -2004,6 +2042,28 @@ mod reason_tests {
             .parse()
             .unwrap();
         assert!(!still_alive(left), "a helper outlived its finished child");
+    }
+
+    /// Until a child runs its own program, `/proc/<pid>` shows its parent's
+    /// memory: this (large) process must not be taken for the child.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_child_is_told_apart_from_its_parent_before_it_is_measured() {
+        assert!(!runs_own_program(std::process::id()));
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .env(MEMORY_CAP_ENV, "1")
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = false;
+        while !seen && Instant::now() < deadline {
+            seen = runs_own_program(child.id());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(seen, "the child never showed its own environment");
     }
 
     #[cfg(unix)]
