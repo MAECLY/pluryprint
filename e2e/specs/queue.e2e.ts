@@ -1,6 +1,6 @@
 import { browser, $, $$, expect } from '@wdio/globals';
 
-import { dismissOnboarding, navigateTo } from './helpers.js';
+import { dismissOnboarding, navigateTo, pageText } from './helpers.js';
 
 /**
  * Queue screen, end to end against the real backend queue.
@@ -24,7 +24,7 @@ describe('Queue', () => {
     // `queue_status` resolves.
     await browser.waitUntil(
       async () => {
-        const body = await (await $('body')).getText();
+        const body = await pageText();
         return /active\s+·\s+\d+\s+pending\s+·\s+\d+\s+done/.test(body);
       },
       {
@@ -33,7 +33,7 @@ describe('Queue', () => {
       },
     );
 
-    const body = await (await $('body')).getText();
+    const body = await pageText();
     // Any of these means the store never reached `ready` against a real host.
     expect(body).not.toContain('Queue unavailable');
     expect(body).not.toContain('Loading the queue…');
@@ -50,9 +50,7 @@ describe('Queue', () => {
     await (await $('[role="radio"]*=Board')).click();
     await browser.waitUntil(
       async () =>
-        (await (await $('body')).getText()).includes(
-          'Board view — kanban across job phases',
-        ),
+        (await pageText()).includes('Board view — kanban across job phases'),
       { timeout: 5_000, timeoutMsg: 'expected the Board subtitle' },
     );
     // Board and Timeline are read-only: the whole-queue controls stay in List.
@@ -61,9 +59,7 @@ describe('Queue', () => {
     await (await $('[role="radio"]*=Timeline')).click();
     await browser.waitUntil(
       async () =>
-        (await (await $('body')).getText()).includes(
-          'Timeline — chronological, with durations',
-        ),
+        (await pageText()).includes('Timeline — chronological, with durations'),
       { timeout: 5_000, timeoutMsg: 'expected the Timeline subtitle' },
     );
 
@@ -81,7 +77,7 @@ describe('Queue', () => {
 
     // "Clear done" is enabled only when there IS history to clear, so its
     // disabled state must agree with the "done" count in the subtitle.
-    const body = await (await $('body')).getText();
+    const body = await pageText();
     const done = Number(/(\d+)\s+done/.exec(body)?.[1] ?? '0');
     const clear = await $('button*=Clear done');
     expect(await clear.isEnabled()).toBe(done > 0);
